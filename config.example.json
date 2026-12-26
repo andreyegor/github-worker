@@ -21,6 +21,19 @@
     "request_timeout": 30,
     "bb_timeout": 60
   },
+  "budget": {
+    "tokens": {
+      "enabled": true,
+      "limit": 500000,
+      "include_cached_input": false
+    },
+    "subscription": {
+      "enabled": true,
+      "window": "weekly",
+      "max_used_percent": 70
+    },
+    "on_unavailable": "pause"
+  },
   "automation": {
     "provider": "codex",
     "permission_mode": "auto",

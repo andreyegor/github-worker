@@ -127,7 +127,7 @@ class Identity(OfflineCase):
         self.config.start()
         self.addCleanup(self.config.stop)
         self.env = {"hostId": worker.HOST}
-        self.status = {"serverId": worker.SERVER, "dataDir": self.data, "thread": {"environment": self.env}}
+        self.status = {"serverId": worker.SERVER, "dataDir": self.data, "thread": {"id": "thr_test", "environment": self.env}}
         self.login = BOT.copy()
         self.replace(subprocess, "check_output", self.request)
 

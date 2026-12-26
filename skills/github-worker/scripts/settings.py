@@ -28,7 +28,7 @@ def load(path=CONFIG_PATH):
                 check(item, example[0] if example else "", key)
         elif isinstance(example, str) and (not value.strip() or any(c in value for c in "\n\r\0")):
             raise SystemExit(f"Проверь значение {key}.")
-        elif isinstance(example, int) and value <= 0:
+        elif type(example) is int and value <= 0:
             raise SystemExit(f"Ожидается положительное число в {key}.")
 
     # Existing installations accepted assignments from everyone.
@@ -51,6 +51,10 @@ def load(path=CONFIG_PATH):
         raise SystemExit("Проверь git.name и git.email.")
     if automation["permission_mode"] not in {"auto", "accept-edits"}:
         raise SystemExit("Поддерживаются режимы auto и accept-edits.")
+    if config["budget"]["subscription"]["max_used_percent"] > 100:
+        raise SystemExit("Укажи budget.subscription.max_used_percent от 1 до 100.")
+    if config["budget"]["on_unavailable"] not in {"pause", "allow"}:
+        raise SystemExit("Укажи pause или allow в budget.on_unavailable.")
     try:
         ZoneInfo(automation["timezone"])
     except (ValueError, ZoneInfoNotFoundError):

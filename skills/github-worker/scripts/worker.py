@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import budget
 import settings
 
 CONFIG = settings.load()
@@ -52,15 +53,51 @@ def guard(diagnostic):
             "Другой экземпляр BB.")
     thread = context.get("thread")
     if thread or not diagnostic or os.getenv("BB_THREAD_ID"):
-        require(thread and (thread.get("environment") or {}).get("hostId") == HOST,
+        require(thread and thread.get("id") and (thread.get("environment") or {}).get("hostId") == HOST,
                 "Нужен тред с окружением на настроенном хосте BB.")
     user = json.loads(read("gh", "api", "--hostname", "github.com", "user"))
     require((user.get("login"), user.get("id")) == (LOGIN, USER_ID),
             "Локальная авторизация gh не соответствует боту. Операция отменена.")
+    return thread["id"] if thread else None
 
 
 def execute(*cmd):
     raise SystemExit(subprocess.run(cmd, env=ENV).returncode)
+
+
+def save(path, state):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, sort_keys=True))
+    tmp.chmod(0o600)
+    tmp.replace(path)
+
+
+def remember_pause(thread, repo, number):
+    # Only an automation's own task thread can request a continuation.
+    project = os.getenv("BB_PROJECT_ID", "")
+    if not re.fullmatch(r"proj_[a-zA-Z0-9_-]+", project):
+        return
+    path = Path(CONFIG["automation"]["state_dir"]) / f"{project}.json"
+    if not path.is_file():
+        return
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = json.loads(path.read_text())
+        if (state["repo"] == repo and state["threads"].get(number) == thread
+                and number in state["seen"]):
+            state.setdefault("paused", {})[number] = thread
+            save(path, state)
+
+
+def check_budget(thread, repo=None, number=None):
+    usage = {"subscription": budget.subscription(CONFIG), "tokens": budget.tokens(CONFIG, thread)}
+    blocked = any(item["blocked"] for item in usage.values())
+    if blocked or repo is None:
+        print(json.dumps(usage))
+    if blocked:
+        if repo and number:
+            remember_pause(thread, repo, number)
+        raise SystemExit("Пауза по бюджету. Проверь расход и доступность счётчиков BB.")
 
 
 def validate_repo(repo):
@@ -149,14 +186,18 @@ def reply(api, number, target, kind, source_id, body):
 
 
 def main(args):
-    guard(args == ["check"])
+    thread = guard(args in (["check"], ["budget"]))
     if args == ["check"]:
         print(json.dumps({"login": LOGIN, "branch_prefix": BRANCH_PREFIX, "skip_labels": GH["skip_labels"]}))
         return
+    if args == ["budget"]:
+        return check_budget(thread)
     require(len(args) >= 2, "Ожидается OWNER/REPO и команда.")
     repo, action, *rest = args
     validate_repo(repo)
     api = f"repos/{repo}"
+    if thread and rest and action in {"eligible", "reply", "commit", "push", "open"}:
+        check_budget(thread, repo, rest[0])
     if action == "eligible" and len(rest) == 1 and re.fullmatch("[1-9][0-9]*", rest[0]):
         require_eligible(api, rest[0])
         print(f"Задача #{rest[0]} доступна.")

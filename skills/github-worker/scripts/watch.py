@@ -10,8 +10,9 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import budget
 import worker as w
-from worker import items
+from worker import items, save
 
 AUTOMATION = w.CONFIG["automation"]
 
@@ -103,12 +104,6 @@ def changes(before, current):
                 yield n, events
 
 
-def save(path, state):
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, sort_keys=True))
-    tmp.replace(path)
-
-
 def tick(path, project, repo):
     state = json.loads(path.read_text()) if path.exists() else None
     if state is not None:
@@ -121,9 +116,16 @@ def tick(path, project, repo):
     # Keep undispatched changes pending, including those arriving while the owner is busy.
     before = state["seen"]
     pending = dict(changes(before, current))
+    paused = state.get("paused", {})
+    for n in list(paused):
+        if n not in current or paused[n] != state["threads"].get(n):
+            del paused[n]
+        else:
+            pending.setdefault(n, []).append("resume")
     state["seen"] = {n: (before[n] if n in pending else current[n])
                      for n in current if n in before}
     unavailable = []
+    subscription = None
     for n, events in sorted(pending.items(), key=lambda pair: pair[1] == ["assigned"]):
         if n in state.get("sending", {}):
             continue
@@ -136,6 +138,14 @@ def tick(path, project, repo):
                 continue
             if rows[0]["status"] not in {"idle", "error"}:
                 continue
+
+        # Check only actionable changes, before marking a delivery in progress.
+        if subscription is None:
+            subscription = budget.subscription(w.CONFIG)
+        if subscription["blocked"]:
+            break
+        if thread and budget.tokens(w.CONFIG, thread)["blocked"]:
+            continue
 
         message = (f"Используй скилл github-worker в режиме работы только для {repo} issue #{n}. "
                    f"События Automations: {', '.join(events)}. Сверь их актуальность в GitHub. "
@@ -154,6 +164,7 @@ def tick(path, project, repo):
                         "--title", f"github-worker {repo} #{n}", "--prompt-file", "-", message=message)
             state["threads"][n] = result["id"]
         del state["sending"][n]
+        paused.pop(n, None)
         state["seen"][n] = current[n]
         save(path, state)
         print(f"{repo} #{n} → {state['threads'][n]}")

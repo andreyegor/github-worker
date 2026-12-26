@@ -14,14 +14,28 @@ PROJECT = "proj_test"
 class Dispatch(OfflineCase):
     def setUp(self):
         super().setUp()
-        self.path = self.temporary_folder() / "state.json"
+        self.path = self.temporary_folder() / f"{PROJECT}.json"
         self.events = {"2": {"issue": "initial"}}
         self.deliveries = []
         self.status = "idle"
+        self.queries = []
+        self.percent = 0
+        self.tokens = {}
         self.replace(watch, "snapshot", lambda repo: self.events)
         self.replace(watch, "bb", self.bb)
+        self.replace(watch.budget, "query", self.query)
         self.assertFalse(self.tick())
         self.assertEqual(self.state()["seen"], self.events)
+
+    def query(self, config, *args):
+        self.queries.append(args)
+        if args[0] == "settings":
+            self.assertEqual(args, ("settings", "usage", "--machine", worker.HOST, "--refresh"))
+            return {"codex": {"status": "ok", "windows": [{"kind": "weekly", "usedPercent": self.percent}]}}
+        self.assertEqual(args, ("thread", "log", args[2], "--all"))
+        total = {"totalTokens": self.tokens.get(args[2], 100) + 10, "cachedInputTokens": 10}
+        return [dict(type="thread/tokenUsage/updated", scope={"turnId": "a"}, seq=5,
+                     data={"tokenUsage": {"total": total}})]
 
     def bb(self, *args, message=None):
         self.assertEqual(args[0], "thread")
@@ -59,8 +73,81 @@ class Dispatch(OfflineCase):
     def test_idle_and_unchanged(self):
         self.assertFalse(self.tick())
         self.assertFalse(self.deliveries)
+        self.assertFalse(self.queries)
         self.spawn()
+        self.assertEqual([q[0] for q in self.queries], ["settings"])
+        self.queries.clear()
         self.assertFalse(self.tick())
+        self.assertFalse(self.queries)
+        self.assertEqual(len(self.deliveries), 1)
+
+    def test_subscription_defers_both_new_and_existing_threads_until_reset(self):
+        self.percent = 70
+        self.events["3"] = {"issue": "another"}
+        self.tick()
+        self.assertFalse(self.deliveries)
+        self.assertNotIn("3", self.state()["seen"])
+        self.assertFalse(self.state().get("sending"))
+        self.percent = 69
+        self.spawn()
+        before = self.state()
+        self.events["3"]["comment 3 182"] = "detail"
+        self.events["4"] = {"issue": "new"}
+        self.percent = 70
+        self.tick()
+        self.assertEqual(len(self.deliveries), 1)
+        self.assertEqual(self.state(), before)
+        self.percent = 0
+        self.tick()
+        self.assertEqual(self.deliveries[-1][0][1:3], ("tell", "thr_3"))
+        self.tick()
+        self.assertEqual(self.state()["threads"]["4"], "thr_4")
+        self.assertEqual(self.state()["seen"], self.events)
+        self.assertEqual(len(self.deliveries), 3)
+
+    def test_token_limit_only_holds_affected_thread(self):
+        self.spawn()
+        self.tokens["thr_3"] = 500000
+        self.events["3"]["issue"] = "changed"
+        self.events["4"] = {"issue": "new"}
+        self.tick()
+        self.assertEqual(self.state()["threads"]["4"], "thr_4")
+        self.assertNotEqual(self.state()["seen"]["3"], self.events["3"])
+        self.assertFalse(self.state().get("sending"))
+        with patch.dict(worker.CONFIG["budget"]["tokens"], limit=500001):
+            self.tick()
+        self.assertEqual(self.deliveries[-1][0][1:3], ("tell", "thr_3"))
+        self.assertEqual(self.state()["seen"], self.events)
+        self.assertEqual(len(self.deliveries), 3)
+
+    def test_limit_reached_inside_worker_resumes_once_in_same_thread(self):
+        self.spawn()
+        self.percent = 70
+        self.replace(worker, "guard", lambda diagnostic: "thr_3")
+        with patch.dict(os.environ, BB_PROJECT_ID=PROJECT), patch.dict(watch.AUTOMATION, state_dir=str(self.path.parent)):
+            with redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "Пауза"):
+                worker.main([REPO, "eligible", "3"])
+        self.assertEqual(self.state()["paused"], {"3": "thr_3"})
+        self.tick()
+        self.assertEqual(len(self.deliveries), 1)
+        self.percent = 0
+        self.tick()
+        self.assertEqual(self.deliveries[-1][0][1:3], ("tell", "thr_3"))
+        self.assertIn("resume", self.deliveries[-1][1])
+        self.assertFalse(self.state()["paused"])
+        self.assertFalse(self.tick())
+        self.assertEqual(len(self.deliveries), 2)
+
+    def test_pause_ignores_unrelated_threads_and_drops_ineligible_issues(self):
+        self.spawn()
+        with patch.dict(os.environ, BB_PROJECT_ID=PROJECT), patch.dict(watch.AUTOMATION, state_dir=str(self.path.parent)):
+            worker.remember_pause("thr_other", REPO, "3")
+            worker.remember_pause("thr_3", "org/other", "3")
+            self.assertNotIn("paused", self.state())
+            worker.remember_pause("thr_3", REPO, "3")
+        del self.events["3"]
+        self.tick()
+        self.assertFalse(self.state()["paused"])
         self.assertEqual(len(self.deliveries), 1)
 
     def test_active_thread_defers_then_coalesces(self):
