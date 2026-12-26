@@ -31,6 +31,15 @@ def load(path=CONFIG_PATH):
         elif type(example) is int and value <= 0:
             raise SystemExit(f"Ожидается положительное число в {key}.")
 
+    # Upgrading an old configuration must not enable an additional GitHub write.
+    if isinstance(config, dict) and isinstance(config.get("budget"), dict):
+        rules = config["budget"]
+        if isinstance(rules.get("tokens"), dict):
+            rules["tokens"].setdefault("on_limit", "pause")
+            rules["tokens"].setdefault("notice", schema["budget"]["tokens"]["notice"])
+        if isinstance(rules.get("subscription"), dict):
+            rules["subscription"].setdefault("resume_after_reset", True)
+
     # Existing installations accepted assignments from everyone.
     if isinstance(config, dict) and isinstance(config.get("github"), dict):
         config["github"].setdefault("assigner_allowlist", [])
@@ -55,6 +64,8 @@ def load(path=CONFIG_PATH):
         raise SystemExit("Укажи budget.subscription.max_used_percent от 1 до 100.")
     if config["budget"]["on_unavailable"] not in {"pause", "allow"}:
         raise SystemExit("Укажи pause или allow в budget.on_unavailable.")
+    if config["budget"]["tokens"]["on_limit"] not in {"pause", "draft_pr"}:
+        raise SystemExit("Укажи pause или draft_pr в budget.tokens.on_limit.")
     try:
         ZoneInfo(automation["timezone"])
     except (ValueError, ZoneInfoNotFoundError):

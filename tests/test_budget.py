@@ -82,7 +82,8 @@ class Budget(OfflineCase):
     def test_bad_config_rejected(self):
         path = self.temporary_folder() / "config.json"
         for section, key, value in (("tokens", "limit", 0), ("tokens", "enabled", 1),
-                                    ("tokens", "include_cached_input", "false"),
+                                    ("tokens", "include_cached_input", "false"), ("tokens", "on_limit", "push"),
+                                    ("tokens", "notice", ""), ("subscription", "resume_after_reset", 1),
                                     ("subscription", "max_used_percent", 101),
                                     ("subscription", "max_used_percent", 0),
                                     ("subscription", "window", ""), (None, "on_unavailable", "ignore")):
@@ -91,13 +92,37 @@ class Budget(OfflineCase):
                 with self.assertRaises(SystemExit):
                     settings.load(path)
 
+    def test_old_configs_do_not_opt_in_to_publication(self):
+        path = self.temporary_folder() / "config.json"
+        del self.rules["tokens"]["on_limit"], self.rules["tokens"]["notice"]
+        del self.rules["subscription"]["resume_after_reset"]
+        path.write_text(json.dumps(self.config))
+        rules = settings.load(path)["budget"]
+        self.assertEqual(rules["tokens"]["on_limit"], "pause")
+        self.assertTrue(rules["subscription"]["resume_after_reset"])
+
+    def test_finish_requires_a_real_limit_and_explicit_configuration(self):
+        self.replace(worker, "guard", lambda diagnostic: "thr_test")
+        self.window["usedPercent"] = 100
+        with patch.object(worker, "locked_finish") as finish, redirect_stdout(io.StringIO()):
+            for events in ([], [snapshot(1, 499999)]):
+                self.events = events
+                with self.assertRaises(SystemExit):
+                    worker.main([REPO, "finish", "12"])
+            self.events = [snapshot(2, 500000)]
+            with patch.dict(worker.CONFIG["budget"]["tokens"], on_limit="pause"), self.assertRaises(SystemExit):
+                worker.main([REPO, "finish", "12"])
+            finish.assert_not_called()
+            worker.main([REPO, "finish", "12", "--staged"])
+            self.assertTrue(finish.call_args.kwargs["staged"])
+
     def test_worker_stops_before_writes_and_reports_only_aggregates(self):
         self.replace(worker, "guard", lambda diagnostic: "thr_test")
         self.replace(worker, "read", self.unexpected)
         self.replace(worker, "remember_pause", lambda *args: None)
         self.events = [snapshot(2, 500001)]
         for action in ("eligible", "commit", "push", "reply", "open"):
-            with redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "Пауза"):
+            with redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "Исчерпан бюджет"):
                 worker.main([REPO, action, "12"])
         self.provider["accountKey"] = "private"
         self.events = [snapshot(3, 10)]

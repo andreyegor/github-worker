@@ -7,6 +7,7 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -104,33 +105,93 @@ def changes(before, current):
                 yield n, events
 
 
+def retry_request(thread):
+    """Return a failed request to retry, '' to wait, or None for an unrelated error."""
+    row = bb("thread", "show", thread)["thread"]
+    failed = row.get("failedTurn") or {}
+    if row["status"] != "error" or row.get("queuedMessageCount") or failed.get("retryQueued"):
+        return ""
+    request = failed.get("turnRequestId")
+    if not request or not w.CONFIG["budget"]["subscription"]["resume_after_reset"]:
+        return None
+    diagnostic = bb("provider-retry", "explain", thread).get("diagnostic") or {}
+    decision = diagnostic.get("decision") or {}
+    if diagnostic.get("requestId") != request:
+        return None
+    if decision.get("kind") == "retry":
+        return ""
+    if decision.get("kind") != "decline" or decision.get("reason") != "beyond-maximum-wait":
+        return None
+    # BB owns scheduled retries. Only cover a confirmed reset beyond its wait limit.
+    availability = diagnostic.get("availability") or {}
+    if availability.get("kind") == "blocked":
+        reset = availability.get("retryAt")
+    else:
+        events = budget.query(w.CONFIG, "thread", "log", thread, "--all")
+        latest = max((e for e in events if e["type"] == "provider/rateLimits/updated"),
+                     key=lambda e: e["seq"], default={})
+        limits = latest.get("data", {}).get("rateLimits") or {}
+        if limits.get("kind") != "subscription-window" or limits.get("status") != "blocked":
+            return ""
+        windows = limits.get("windows") or []
+        blocked = [item for item in windows if item.get("status") == "blocked"]
+        reset = max((item["resetsAtMs"] for item in blocked or windows
+                     if type(item.get("resetsAtMs")) is int), default=None)
+    return request if type(reset) is int and 0 < reset <= time.time() * 1000 else ""
+
+
+def finish_thread(project, repo, number, thread):
+    details = bb("thread", "show", thread)
+    row, env = details["thread"], details["environment"]
+    if row["status"] not in {"idle", "error"} or row.get("queuedMessageCount"):
+        return None
+    w.require(row["id"] == thread and row["projectId"] == project and not row["archivedAt"]
+              and env and row["environmentId"] == env["id"] and env["projectId"] == project
+              and env["hostId"] == w.HOST and env["managed"] and env["isWorktree"]
+              and Path(env["path"]).is_absolute(), "Проверь рабочую папку BB для задачи.")
+    return w.locked_finish(repo, number, Path(env["path"]))
+
+
 def tick(path, project, repo):
     state = json.loads(path.read_text()) if path.exists() else None
     if state is not None:
         w.require(state["repo"] == repo, "Для этого проекта сохранён другой репозиторий.")
     current = snapshot(repo)
     if state is None:
-        save(path, {"repo": repo, "seen": current, "threads": {}})
+        save(path, {"repo": repo, "seen": current, "threads": {}, "checking": {}})
         return
 
     # Keep undispatched changes pending, including those arriving while the owner is busy.
+    original = json.dumps(state, sort_keys=True)
     before = state["seen"]
     pending = dict(changes(before, current))
     paused = state.get("paused", {})
     for n in list(paused):
         if n not in current or paused[n] != state["threads"].get(n):
             del paused[n]
-        else:
+        elif w.CONFIG["budget"]["subscription"]["resume_after_reset"]:
             pending.setdefault(n, []).append("resume")
     state["seen"] = {n: (before[n] if n in pending else current[n])
                      for n in current if n in before}
+    # The final model reply may cross the threshold after the last worker command.
+    checking = state.setdefault("checking", dict(state["threads"]))
+    for n in list(checking):
+        if n not in current or checking[n] != state["threads"].get(n):
+            del checking[n]
+        else:
+            pending.setdefault(n, [])
+    rule = w.CONFIG["budget"]["tokens"]
     unavailable = []
     subscription = None
     for n, events in sorted(pending.items(), key=lambda pair: pair[1] == ["assigned"]):
         if n in state.get("sending", {}):
             continue
         thread = state["threads"].get(n)
+        retry = None
         if thread:
+            key = [thread, rule["limit"], rule["include_cached_input"]]
+            if rule["enabled"] and state.get("finished", {}).get(n) == key:
+                continue
             rows = bb("thread", "list", "--project", project, "--machine", w.HOST,
                       "--thread", thread, "--include-hidden")
             if len(rows) != 1 or rows[0]["id"] != thread or rows[0]["archivedAt"]:
@@ -138,13 +199,44 @@ def tick(path, project, repo):
                 continue
             if rows[0]["status"] not in {"idle", "error"}:
                 continue
+            usage = budget.tokens(w.CONFIG, thread)
+            if usage["status"] == "limit" and rule["on_limit"] == "draft_pr":
+                try:
+                    result = finish_thread(project, repo, n, thread)
+                except (SystemExit, OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
+                    unavailable.append(n)
+                    continue
+                if result is not None:
+                    state.setdefault("finished", {})[n] = key
+                    checking.pop(n, None)
+                    paused.pop(n, None)
+                    save(path, state)
+                    print(f"{repo} #{n} · Исчерпан бюджет токенов. {result}")
+                continue
+            if usage["blocked"]:
+                continue
+            if rows[0]["status"] == "error":
+                retry = retry_request(thread)
+                if retry == "":
+                    continue
+            if not events and not retry:
+                checking.pop(n, None)
+                continue
 
         # Check only actionable changes, before marking a delivery in progress.
         if subscription is None:
             subscription = budget.subscription(w.CONFIG)
         if subscription["blocked"]:
-            break
-        if thread and budget.tokens(w.CONFIG, thread)["blocked"]:
+            continue
+        if retry:
+            result = bb("thread", "retry", thread, "--turn", retry)
+            w.require(result["ok"] and result["delivery"] in {"sent", "queued"}, "BB не подтвердил повтор.")
+            checking[n] = thread
+            paused.pop(n, None)
+            save(path, state)
+            print(f"{repo} #{n} · Продолжение после сброса подписки")
+            return
+        if not events:
             continue
 
         message = (f"Используй скилл github-worker в режиме работы только для {repo} issue #{n}. "
@@ -165,16 +257,18 @@ def tick(path, project, repo):
             state["threads"][n] = result["id"]
         del state["sending"][n]
         paused.pop(n, None)
+        checking[n] = state["threads"][n]
+        state.get("finished", {}).pop(n, None)
         state["seen"][n] = current[n]
         save(path, state)
         print(f"{repo} #{n} → {state['threads'][n]}")
         return
-    if state["seen"] != before:
+    if json.dumps(state, sort_keys=True) != original:
         save(path, state)
     if state.get("sending"):
         raise SystemExit("Проверь незавершённую отправку BB для задач " + ", ".join(state["sending"]))
     if unavailable:
-        raise SystemExit("Недоступны треды BB для задач " + ", ".join(unavailable))
+        raise SystemExit("Проверь треды BB и публикацию для задач " + ", ".join(unavailable))
 
 
 def automation_plan(project, repo):

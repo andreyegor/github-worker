@@ -4,7 +4,7 @@ import json
 import os
 import sys
 from contextlib import redirect_stdout
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tests.support import REPO, OfflineCase, watch, worker
 
@@ -21,6 +21,7 @@ class Dispatch(OfflineCase):
         self.queries = []
         self.percent = 0
         self.tokens = {}
+        self.finish = self.replace(worker, "locked_finish", Mock(return_value="draft"))
         self.replace(watch, "snapshot", lambda repo: self.events)
         self.replace(watch, "bb", self.bb)
         self.replace(watch.budget, "query", self.query)
@@ -46,6 +47,14 @@ class Dispatch(OfflineCase):
             if self.status == "missing":
                 return []
             return [dict(id=args[args.index("--thread") + 1], status=self.status, archivedAt=None)]
+        if args[1] == "show":
+            return {"thread": dict(id=args[2], status=self.status, projectId=PROJECT, environmentId="env",
+                                   archivedAt=None, queuedMessageCount=0),
+                    "environment": dict(id="env", projectId=PROJECT, hostId=worker.HOST,
+                                        managed=True, isWorktree=True, path=str(self.path.parent))}
+        if args[1] == "retry":
+            self.deliveries.append((args, message))
+            return {"ok": True, "delivery": "sent"}
         self.assertIn(REPO, message)
         self.deliveries.append((args, message))
         if args[1] == "spawn":
@@ -76,6 +85,9 @@ class Dispatch(OfflineCase):
         self.assertFalse(self.queries)
         self.spawn()
         self.assertEqual([q[0] for q in self.queries], ["settings"])
+        self.queries.clear()
+        self.assertFalse(self.tick())
+        self.assertEqual(self.queries, [("thread", "log", "thr_3", "--all")])
         self.queries.clear()
         self.assertFalse(self.tick())
         self.assertFalse(self.queries)
@@ -111,6 +123,7 @@ class Dispatch(OfflineCase):
         self.events["3"]["issue"] = "changed"
         self.events["4"] = {"issue": "new"}
         self.tick()
+        self.finish.assert_called_once_with(REPO, "3", self.path.parent)
         self.assertEqual(self.state()["threads"]["4"], "thr_4")
         self.assertNotEqual(self.state()["seen"]["3"], self.events["3"])
         self.assertFalse(self.state().get("sending"))
@@ -119,6 +132,55 @@ class Dispatch(OfflineCase):
         self.assertEqual(self.deliveries[-1][0][1:3], ("tell", "thr_3"))
         self.assertEqual(self.state()["seen"], self.events)
         self.assertEqual(len(self.deliveries), 3)
+
+    def test_last_reply_exhausts_tokens_without_another_event(self):
+        self.spawn()
+        self.tokens["thr_3"] = 500001
+        self.percent = 70
+        self.status = "active"
+        self.assertFalse(self.tick())
+        self.finish.assert_not_called()
+        self.status = "idle"
+        self.assertIn("draft", self.tick())
+        self.percent = 0
+        self.events["3"]["issue"] = "changed"
+        self.assertFalse(self.tick())
+        self.finish.assert_called_once_with(REPO, "3", self.path.parent)
+        self.assertEqual(len(self.deliveries), 1)
+
+    def test_legacy_or_disabled_publication_and_missing_usage(self):
+        self.spawn()
+        self.tokens["thr_3"] = 500000
+        with patch.dict(worker.CONFIG["budget"]["tokens"], on_limit="pause"):
+            self.assertFalse(self.tick())
+        with patch.object(watch.budget, "query", side_effect=TimeoutError):
+            self.assertFalse(self.tick())
+        self.finish.assert_not_called()
+        self.assertEqual(len(self.deliveries), 1)
+
+    def test_failed_publication_is_rechecked_without_calling_the_agent(self):
+        self.spawn()
+        self.tokens["thr_3"] = 500000
+        with patch.object(worker, "locked_finish", side_effect=TimeoutError), self.assertRaises(SystemExit):
+            self.tick()
+        self.assertIn("draft", self.tick())
+        self.assertFalse(self.tick())
+        self.assertEqual(len(self.deliveries), 1)
+
+    def test_retry_after_reset_respects_shared_budget_and_existing_queue(self):
+        self.spawn()
+        self.status = "error"
+        with patch.object(watch, "retry_request", return_value=""):
+            self.assertFalse(self.tick())
+        self.percent = 70
+        with patch.object(watch, "retry_request", return_value="req_3"):
+            self.assertFalse(self.tick())
+            self.percent = 1
+            self.tick()
+        self.assertEqual(self.deliveries[-1][0], ("thread", "retry", "thr_3", "--turn", "req_3"))
+        self.status = "idle"
+        self.assertFalse(self.tick())
+        self.assertEqual(len(self.deliveries), 2)
 
     def test_limit_reached_inside_worker_resumes_once_in_same_thread(self):
         self.spawn()

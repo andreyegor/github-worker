@@ -25,12 +25,15 @@
     "tokens": {
       "enabled": true,
       "limit": 500000,
-      "include_cached_input": false
+      "include_cached_input": false,
+      "on_limit": "draft_pr",
+      "notice": "Бюджет токенов на эту задачу исчерпан. Бот остановил работу. Изменения могут быть неполными и требуют проверки."
     },
     "subscription": {
       "enabled": true,
       "window": "weekly",
-      "max_used_percent": 70
+      "max_used_percent": 70,
+      "resume_after_reset": true
     },
     "on_unavailable": "pause"
   },

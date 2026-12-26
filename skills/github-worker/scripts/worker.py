@@ -97,6 +97,8 @@ def check_budget(thread, repo=None, number=None):
     if blocked:
         if repo and number:
             remember_pause(thread, repo, number)
+            if usage["tokens"]["status"] == "limit" and CONFIG["budget"]["tokens"]["on_limit"] == "draft_pr":
+                raise SystemExit("Исчерпан бюджет токенов. Заверши только публикацию через worker finish по инструкции.")
         raise SystemExit("Пауза по бюджету. Проверь расход и доступность счётчиков BB.")
 
 
@@ -185,6 +187,98 @@ def reply(api, number, target, kind, source_id, body):
                payload=json.dumps({"body": body})))
 
 
+def git_url(repo, git):
+    url = f"https://github.com/{repo}.git"
+    keys = read(*git, "config", "--name-only", "--list").lower().splitlines()
+    require(not any(k.endswith((".pushinsteadof", ".extraheader")) for k in keys),
+            "Git задаёт отдельный адрес отправки или HTTP-заголовки. Проверь локальный конфиг.")
+    require(read(*git, "ls-remote", "--get-url", url) == url,
+            "Git перенаправляет URL репозитория.")
+    return url
+
+
+def check_branch(repo, branch, git):
+    remote = read(*git, "remote", "get-url", "origin").lower().removesuffix(".git")
+    require(remote in {prefix + repo.lower() for prefix in
+                       ("https://github.com/", "git@github.com:", "ssh://git@github.com/")}
+            and read(*git, "branch", "--show-current") == branch,
+            f"Проверь origin и ветку {branch}.")
+
+
+def task_prs(repo, branch):
+    prs = json.loads(read("gh", "pr", "list", "-R", repo, "--state", "all", "--head", branch,
+                          "--json", "number,state,author,isCrossRepository,headRefOid,headRefName,baseRefName,body,url"))
+    require(not prs or (len(prs) == 1 and prs[0]["state"] == "OPEN"
+                        and not prs[0]["isCrossRepository"] and prs[0]["author"]["login"] == LOGIN
+                        and prs[0].get("headRefName", branch) == branch),
+            "Проверь историю PR. Новая публикация для этой ветки заблокирована.")
+    return prs
+
+
+def finish(repo, number, path, staged=False):
+    """Publish a bounded handoff after a confirmed token limit. Never stage files here."""
+    api = f"repos/{repo}"
+    branch = f"{BRANCH_PREFIX}{number}"
+    git = (*GIT, "-C", str(path))
+    require_eligible(api, number)
+    prs = task_prs(repo, branch)
+    pr = prs[0] if prs else None
+    marker = "<!-- github-worker:tokens-exhausted -->"
+    notice = CONFIG["budget"]["tokens"]["notice"] + "\n\n" + marker
+    if pr:
+        dest = f"{api}/issues/{pr['number']}/comments"
+        if marker in (pr.get("body") or "") or any(
+                (c.get("user") or {}).get("id") == USER_ID and marker in (c.get("body") or "")
+                for c in items(dest)):
+            return pr["url"]
+
+    url = git_url(repo, git)
+    check_branch(repo, branch, git)
+    base = pr["baseRefName"] if pr else read("gh", "api", api, "--jq", ".default_branch")
+    base_ref, ref = "refs/heads/" + base, "refs/heads/" + branch
+    read(*git, "check-ref-format", base_ref)
+    require(base != branch, "Ветка задачи совпадает с базовой.")
+    refs = {name: sha for sha, name in (line.split() for line in
+            read(*git, "ls-remote", "--heads", url, base_ref, ref).splitlines())}
+    published = refs.get(ref)
+    require(base_ref in refs and (not pr or published == pr["headRefOid"]), "Проверь базу и вершину PR.")
+    read(*git, "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", url, base_ref)
+    if staged:
+        read(*git, "diff", "--cached", "--check")
+        if read(*git, "diff", "--cached", "--name-only"):
+            read(*git, "commit", "-m", f"Save partial progress for #{number}")
+    head = read(*git, "rev-parse", "HEAD")
+    base_sha = refs[base_ref]
+    if published and published != head:
+        require(read(*git, "merge-base", published, head) == published, "Удалённая ветка изменилась.")
+    if not pr or published != head:
+        history = read(*git, "log", "--format=%an%n%ae%n%cn%n%ce", f"{published if pr else base_sha}..{head}").splitlines()
+        require(history == [NAME, EMAIL, NAME, EMAIL] * (len(history) // 4),
+                "В ветке обнаружены посторонние коммиты.")
+    if not pr and not read(*git, "diff", "--name-only", f"{base_sha}...{head}"):
+        return "Нет подготовленных изменений для PR. Локальные файлы сохранены."
+    if published != head:
+        require_eligible(api, number)
+        read(*git, "push", "--no-follow-tags", "--no-recurse-submodules", url, f"{head}:{ref}")
+    require(read(*git, "ls-remote", "--heads", url, ref).split()[:1] == [head],
+            "Опубликованная ветка изменилась.")
+    require_eligible(api, number)
+    if pr:
+        payload = {"body": notice}
+    else:
+        dest = f"{api}/pulls"
+        payload = {"draft": True, "base": base, "head": branch, "title": f"Незавершённая работа по #{number}",
+                   "body": f"Refs #{number}\n\n{notice}"}
+    return read("gh", "api", "--method", "POST", dest, "--input", "-", "--jq", ".html_url",
+                payload=json.dumps(payload))
+
+
+def locked_finish(repo, number, path, staged=False):
+    with (DATA_DIR / "skills/github-worker/SKILL.md").open() as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return finish(repo, number, path, staged)
+
+
 def main(args):
     thread = guard(args in (["check"], ["budget"]))
     if args == ["check"]:
@@ -217,6 +311,13 @@ def main(args):
         with (DATA_DIR / "skills/github-worker/SKILL.md").open() as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             return reply(api, *rest, body)
+    if action == "finish":
+        require(rest and re.fullmatch("[1-9][0-9]*", rest[0]) and rest[1:] in ([], ["--staged"]),
+                "Ожидается finish N [--staged].")
+        require(CONFIG["budget"]["tokens"]["on_limit"] == "draft_pr"
+                and budget.tokens(CONFIG, thread)["status"] == "limit", "Лимит токенов не подтверждён.")
+        print(locked_finish(repo, rest[0], Path.cwd(), staged=bool(rest[1:])))
+        return
     if action == "repo":
         execute("gh", "repo", "view", repo, "--json", "nameWithOwner,defaultBranchRef,viewerPermission")
     if rest and (action, rest[0]) in {("issue", "list"), ("issue", "view"), ("pr", "view"),
@@ -227,12 +328,7 @@ def main(args):
     if action == "reviews" and len(rest) == 1 and rest[0].isdigit():
         execute("gh", "api", "--paginate", f"{api}/pulls/{rest[0]}/comments")
 
-    url = f"https://github.com/{repo}.git"
-    keys = read(*GIT, "config", "--name-only", "--list").lower().splitlines()
-    require(not any(k.endswith((".pushinsteadof", ".extraheader")) for k in keys),
-            "Git задаёт отдельный адрес отправки или HTTP-заголовки. Проверь локальный конфиг.")
-    require(read(*GIT, "ls-remote", "--get-url", url) == url,
-            "Git перенаправляет URL репозитория.")
+    url = git_url(repo, GIT)
     if action == "branches" and not rest:
         execute(*GIT, "ls-remote", "--heads", url, f"refs/heads/{BRANCH_PREFIX}*")
     if action == "fetch" and len(rest) == 1:
@@ -244,17 +340,10 @@ def main(args):
             and re.fullmatch("[1-9][0-9]*", rest[0]), "Ожидается commit N, push N или open N BASE TITLE.")
     number = rest[0]
     branch = f"{BRANCH_PREFIX}{number}"
-    remote = read(*GIT, "remote", "get-url", "origin").lower().removesuffix(".git")
-    require(remote in {prefix + repo.lower() for prefix in
-                       ("https://github.com/", "git@github.com:", "ssh://git@github.com/")}
-            and read(*GIT, "branch", "--show-current") == branch,
-            f"Проверь origin и ветку {branch}.")
+    check_branch(repo, branch, GIT)
     require_eligible(api, number)
-    prs = json.loads(read("gh", "pr", "list", "-R", repo, "--state", "all", "--head", branch,
-                          "--json", "number,state,author,isCrossRepository,headRefOid"))
-    require(not prs or (action != "open" and len(prs) == 1 and prs[0]["state"] == "OPEN"
-                        and not prs[0]["isCrossRepository"] and prs[0]["author"]["login"] == LOGIN),
-            "Проверь историю PR. Новая публикация для этой ветки заблокирована.")
+    prs = task_prs(repo, branch)
+    require(action != "open" or not prs, "PR для этой ветки уже открыт.")
     if action == "commit":
         execute(*GIT, "commit", "--file=-")
     require(read(*GIT, "log", "-1", "--format=%an%n%ae%n%cn%n%ce").splitlines() == [NAME, EMAIL, NAME, EMAIL],
