@@ -1,0 +1,35 @@
+{
+  "bb": {
+    "server_id": "srv_example",
+    "host_id": "host_example",
+    "data_dir": "/home/example/.bb",
+    "system_user": "example",
+    "home": "/home/example"
+  },
+  "github": {
+    "login": "example-bot",
+    "user_id": 12345678,
+    "branch_prefix": "example-bot/issue-",
+    "skip_labels": [
+      "agent:skip",
+      "agent:blocked"
+    ]
+  },
+  "runtime": {
+    "path": "/usr/bin:/bin",
+    "request_timeout": 30,
+    "bb_timeout": 60
+  },
+  "automation": {
+    "provider": "codex",
+    "permission_mode": "auto",
+    "cron": "*/5 * * * *",
+    "timezone": "Etc/UTC",
+    "timeout": "5m",
+    "state_dir": "/home/example/.local/state/github-worker"
+  },
+  "git": {
+    "name": "Example Developer",
+    "email": "developer@example.org"
+  }
+}

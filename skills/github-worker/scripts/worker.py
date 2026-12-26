@@ -1,0 +1,207 @@
+"""Run GitHub operations only as the local bot in the Linux BB instance."""
+import fcntl
+import hashlib
+import json
+import os
+import platform
+import pwd
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import settings
+
+CONFIG = settings.load()
+BB, GH, RUNTIME = CONFIG["bb"], CONFIG["github"], CONFIG["runtime"]
+SERVER, HOST = BB["server_id"], BB["host_id"]
+HOME, DATA_DIR = BB["home"], Path(BB["data_dir"])
+LOGIN, USER_ID = GH["login"], GH["user_id"]
+NAME, EMAIL = CONFIG["git"]["name"], CONFIG["git"]["email"]
+BRANCH_PREFIX = GH["branch_prefix"]
+SKIP_LABELS = {label.casefold() for label in GH["skip_labels"]}
+
+# BB can inject a personal GH_TOKEN, Git helper, URL rewrites and author.
+# Pass only the bot's environment to gh, Git and their children.
+ENV = dict(HOME=HOME, PATH=RUNTIME["path"], LANG="C.UTF-8", GH_HOST="github.com",
+           GH_PROMPT_DISABLED="1", GH_NO_UPDATE_NOTIFIER="1", GIT_TERMINAL_PROMPT="0",
+           GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
+           GIT_AUTHOR_NAME=NAME, GIT_AUTHOR_EMAIL=EMAIL,
+           GIT_COMMITTER_NAME=NAME, GIT_COMMITTER_EMAIL=EMAIL)
+GIT = ("git", "-c", "credential.helper=", "-c",
+       "credential.https://github.com.helper=!gh auth git-credential")
+
+
+def require(condition, reason):
+    if not condition:
+        raise SystemExit(reason)
+
+
+def read(*cmd, payload=None):
+    return subprocess.check_output(cmd, env=ENV, text=True, input=payload, timeout=RUNTIME["request_timeout"]).strip()
+
+
+def guard(diagnostic):
+    require(platform.system() == "Linux" and pwd.getpwuid(os.getuid()).pw_name == BB["system_user"]
+            and (DATA_DIR / "host-id").read_text().strip() == HOST,
+            "Проверь настроенный Linux-хост и системного пользователя.")
+    context = json.loads(subprocess.check_output(["bb", "status", "--json"], timeout=RUNTIME["bb_timeout"]))
+    require(context.get("serverId") == SERVER and context.get("dataDir") == str(DATA_DIR),
+            "Другой экземпляр BB.")
+    thread = context.get("thread")
+    if thread or not diagnostic or os.getenv("BB_THREAD_ID"):
+        require(thread and (thread.get("environment") or {}).get("hostId") == HOST,
+                "Нужен тред с окружением на настроенном хосте BB.")
+    user = json.loads(read("gh", "api", "--hostname", "github.com", "user"))
+    require((user.get("login"), user.get("id")) == (LOGIN, USER_ID),
+            "Локальная авторизация gh не соответствует боту. Операция отменена.")
+
+
+def execute(*cmd):
+    raise SystemExit(subprocess.run(cmd, env=ENV).returncode)
+
+
+def validate_repo(repo):
+    require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]*/[a-zA-Z0-9_.-]+", repo)
+            and repo.split("/")[1] not in {".", ".."},
+            "Нужен репозиторий в формате OWNER/REPO.")
+
+
+def assigned(issue):
+    return ("pull_request" not in issue and issue["state"] == "open"
+            and any(a["id"] == USER_ID for a in issue["assignees"])
+            and not any(label["name"].casefold() in SKIP_LABELS for label in issue["labels"]))
+
+
+def human_comment(item):
+    user = item.get("user") or {}
+    return (user.get("type") == "User" and user.get("id") not in (None, USER_ID)
+            and user.get("login", "").casefold() != LOGIN.casefold() and not user.get("login", "").endswith("[bot]")
+            and not item.get("performed_via_github_app") and bool((item.get("body") or "").strip()))
+
+
+def body_version(item):
+    return hashlib.sha256((item.get("body") or "").strip().encode()).hexdigest()[:16]
+
+
+def items(path, selector=".[]"):
+    sep = "&" if "?" in path else "?"
+    lines = read("gh", "api", "--paginate", path + sep + "per_page=100",
+                 "--jq", selector + " | @json")
+    return [json.loads(line) for line in lines.splitlines()]
+
+
+def reply(api, number, target, kind, source_id, body):
+    issue = json.loads(read("gh", "api", f"{api}/issues/{number}"))
+    require(assigned(issue) and (target != number or not issue.get("locked")),
+            "Ответ на эту задачу недоступен.")
+    if target != number:
+        pr = json.loads(read("gh", "api", f"{api}/pulls/{target}"))
+        require(pr["state"] == "open" and not pr["locked"] and pr["user"]["id"] == USER_ID
+                and pr["head"]["ref"] == f"{BRANCH_PREFIX}{number}"
+                and pr["head"]["repo"] and pr["head"]["repo"]["id"] == pr["base"]["repo"]["id"],
+                "Нужен открытый PR бота из ветки этой задачи в том же репозитории.")
+
+    # Scope the source and duplicate check to this issue, PR or review thread.
+    dest = f"{api}/pulls/{target}/comments" if kind == "inline" else f"{api}/issues/{target}/comments"
+    replies = items(dest)
+    sources = items(f"{api}/pulls/{target}/reviews") if kind == "review" else replies
+    source = next((c for c in sources if str(c["id"]) == source_id), None)
+    require(source and human_comment(source) and source.get("state") not in {"PENDING", "DISMISSED"},
+            "Нужен опубликованный комментарий человека в этом обсуждении.")
+    marker = f"<!-- github-worker:{kind}:{source_id}:{body_version(source)} -->"
+    for existing in replies:
+        if (existing.get("user") or {}).get("id") == USER_ID and marker in (existing.get("body") or ""):
+            print("Ответ уже опубликован", existing["html_url"])
+            return
+    if kind == "inline":
+        root = source.get("in_reply_to_id") or source["id"]
+        dest += f"/{root}/replies"
+    else:
+        body = f"[↪ {source['user']['login']}]({source['html_url']})\n\n{body}"
+    body += "\n\n" + marker
+    require(len(body.encode()) <= 65536, "Слишком длинный ответ.")
+    print(read("gh", "api", "--method", "POST", dest, "--input", "-", "--jq", ".html_url",
+               payload=json.dumps({"body": body})))
+
+
+def main(args):
+    guard(args == ["check"])
+    if args == ["check"]:
+        print(json.dumps({"login": LOGIN, "branch_prefix": BRANCH_PREFIX, "skip_labels": GH["skip_labels"]}))
+        return
+    require(len(args) >= 2, "Ожидается OWNER/REPO и команда.")
+    repo, action, *rest = args
+    validate_repo(repo)
+    api = f"repos/{repo}"
+    if action == "reply":
+        require(len(rest) == 4 and all(re.fullmatch("[1-9][0-9]*", rest[i]) for i in (0, 1, 3))
+                and (rest[2] == "comment" or (rest[0] != rest[1] and rest[2] in {"inline", "review"})),
+                "Ожидается reply ISSUE TARGET comment|inline|review COMMENT_ID.")
+        body = sys.stdin.read().strip()
+        require(body and "<!-- github-worker:" not in body, "Нужен текст ответа без служебной метки.")
+        # All thread-local copies share one lock on the installed skill.
+        with (DATA_DIR / "skills/github-worker/SKILL.md").open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return reply(api, *rest, body)
+    if action == "repo":
+        execute("gh", "repo", "view", repo, "--json", "nameWithOwner,defaultBranchRef,viewerPermission")
+    if rest and (action, rest[0]) in {("issue", "list"), ("issue", "view"), ("pr", "view"),
+                                     ("pr", "list"), ("pr", "checks"), ("run", "view")}:
+        require(not any(a.startswith(("-R", "--repo")) or "://" in a for a in rest),
+                "Репозиторий задаётся первым аргументом.")
+        execute("gh", action, *rest, "-R", repo)
+    if action == "reviews" and len(rest) == 1 and rest[0].isdigit():
+        execute("gh", "api", "--paginate", f"{api}/pulls/{rest[0]}/comments")
+
+    url = f"https://github.com/{repo}.git"
+    keys = read(*GIT, "config", "--name-only", "--list").lower().splitlines()
+    require(not any(k.endswith((".pushinsteadof", ".extraheader")) for k in keys),
+            "Git задаёт отдельный адрес отправки или HTTP-заголовки. Проверь локальный конфиг.")
+    require(read(*GIT, "ls-remote", "--get-url", url) == url,
+            "Git перенаправляет URL репозитория.")
+    if action == "branches" and not rest:
+        execute(*GIT, "ls-remote", "--heads", url, f"refs/heads/{BRANCH_PREFIX}*")
+    if action == "fetch" and len(rest) == 1:
+        ref = "refs/heads/" + rest[0]
+        read(*GIT, "check-ref-format", ref)
+        execute(*GIT, "fetch", "--no-tags", url, ref)
+
+    require(action in ("commit", "push", "open") and len(rest) == (3 if action == "open" else 1)
+            and re.fullmatch("[1-9][0-9]*", rest[0]), "Ожидается commit N, push N или open N BASE TITLE.")
+    number = rest[0]
+    branch = f"{BRANCH_PREFIX}{number}"
+    remote = read(*GIT, "remote", "get-url", "origin").lower().removesuffix(".git")
+    require(remote in {prefix + repo.lower() for prefix in
+                       ("https://github.com/", "git@github.com:", "ssh://git@github.com/")}
+            and read(*GIT, "branch", "--show-current") == branch,
+            f"Проверь origin и ветку {branch}.")
+    issue = json.loads(read("gh", "api", f"{api}/issues/{number}"))
+    require(assigned(issue),
+            "Задача закрыта, заблокирована или не назначена боту.")
+    prs = json.loads(read("gh", "pr", "list", "-R", repo, "--state", "all", "--head", branch,
+                          "--json", "number,state,author,isCrossRepository,headRefOid"))
+    require(not prs or (action != "open" and len(prs) == 1 and prs[0]["state"] == "OPEN"
+                        and not prs[0]["isCrossRepository"] and prs[0]["author"]["login"] == LOGIN),
+            "Проверь историю PR. Новая публикация для этой ветки заблокирована.")
+    if action == "commit":
+        execute(*GIT, "commit", "--file=-")
+    require(read(*GIT, "log", "-1", "--format=%an%n%ae%n%cn%n%ce").splitlines() == [NAME, EMAIL, NAME, EMAIL],
+            "Автор или коммитер HEAD не соответствует настройкам Git.")
+    ref = f"refs/heads/{branch}"
+    published = read(*GIT, "ls-remote", "--heads", url, ref).split()[:1]
+    if action == "push":
+        require(not prs or published == [prs[0]["headRefOid"]], "Состояние ветки и PR расходится.")
+        execute(*GIT, "push", "--no-follow-tags", "--no-recurse-submodules", url, "HEAD:" + ref)
+    require(published == [read(*GIT, "rev-parse", "HEAD")],
+            "Опубликованная ветка не совпадает с HEAD.")
+    execute("gh", "pr", "create", "-R", repo, "--head", branch, "--base", rest[1],
+            "--title", rest[2], "--body-file", "-")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise SystemExit(f"Операция остановлена ({type(error).__name__}).") from None
