@@ -30,6 +30,8 @@ class Settings(OfflineCase):
             ("github", "assigner_allowlist", [""]), ("github", "assigner_allowlist", [123]),
             ("github", "branch_prefix", "wrong//branch"), ("runtime", "request_timeout", 0),
             ("automation", "permission_mode", "full"), ("automation", "unexpected", "field"),
+            ("automation", "model", " "), ("automation", "model", 42),
+            ("automation", "effort", ""), ("automation", "effort", True),
         ):
             with self.subTest(section=section, key=key):
                 config = settings.load(EXAMPLE)
@@ -37,6 +39,20 @@ class Settings(OfflineCase):
                 path.write_text(json.dumps(config))
                 with self.assertRaises(SystemExit):
                     settings.load(path)
+
+    def test_optional_model_and_effort(self):
+        config = settings.load(EXAMPLE)
+        path = self.temporary_folder() / "config.json"
+        del config["automation"]["model"]
+        del config["automation"]["effort"]
+        path.write_text(json.dumps(config))
+        self.assertIsNone(settings.load(path)["automation"]["model"])
+        self.assertIsNone(settings.load(path)["automation"]["effort"])
+        config["automation"]["model"] = "vendor/model"
+        config["automation"]["effort"] = "high"
+        path.write_text(json.dumps(config))
+        self.assertEqual(settings.load(path)["automation"]["model"], "vendor/model")
+        self.assertEqual(settings.load(path)["automation"]["effort"], "high")
 
     def test_assigner_config(self):
         config = settings.load(EXAMPLE)
@@ -263,3 +279,46 @@ class LocalGit(OfflineCase):
                        dict(isCrossRepository=True), dict(headRefOid="a" * 40)):
             with self.subTest(change=change), patch.dict(pr, change):
                 self.invoke("push", "12", allowed=False)
+
+
+class Board(OfflineCase):
+    def setUp(self):
+        super().setUp()
+        self.replace(worker, "guard", lambda diagnostic: "thread")
+        self.budget = self.replace(worker, "check_budget", unittest.mock.Mock())
+        self.card = dict(id="item", isArchived=False, status=dict(optionId="old"),
+                         project=dict(id="project", closed=False,
+                                      field=dict(id="field", options=[dict(id="new"), dict(id="old")])))
+        self.edit = unittest.mock.Mock(return_value="")
+        self.replace(worker, "read", self.request)
+
+    def request(self, *args):
+        if args == ("gh", "api", f"repos/{REPO}/issues/12"):
+            return json.dumps(issue(node_id="issue"))
+        if args[:3] == ("gh", "api", "graphql"):
+            self.assertEqual(args[-1], "id=issue")
+            return json.dumps(dict(data=dict(node=dict(projectItems=dict(nodes=[self.card])))))
+        return self.edit(*args)
+
+    def board(self, *args):
+        with redirect_stdout(io.StringIO()) as output:
+            worker.main([REPO, "board", "12", *args])
+        return output.getvalue()
+
+    def test_move(self):
+        self.card["status"] = None
+        self.assertEqual(json.loads(self.board()), [self.card])
+        self.board("item", "-", "new")
+        self.budget.assert_called_with("thread", REPO, "12")
+        self.edit.assert_called_once_with("gh", "project", "item-edit", "--project-id", "project",
+                                          "--id", "item", "--field-id", "field",
+                                          "--single-select-option-id", "new")
+
+    def test_skip_or_reject(self):
+        self.board("item", "old", "old")
+        for args in [("other", "old", "new"), ("item", "-", "new"), ("item", "old", "unknown")]:
+            with self.assertRaises(SystemExit):
+                self.board(*args)
+        self.card["isArchived"] = True
+        self.assertEqual(json.loads(self.board()), [])
+        self.edit.assert_not_called()

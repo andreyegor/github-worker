@@ -43,6 +43,10 @@ def load(path=CONFIG_PATH):
     # Existing installations accepted assignments from everyone.
     if isinstance(config, dict) and isinstance(config.get("github"), dict):
         config["github"].setdefault("assigner_allowlist", [])
+    if isinstance(config, dict) and isinstance(config.get("automation"), dict):
+        for key in ("model", "effort"):
+            if config["automation"].setdefault(key, None) is not None:
+                schema["automation"][key] = "id"
     check(config, schema, "config")
     bb, gh, automation = config["bb"], config["github"], config["automation"]
     for folder in (bb["home"], bb["data_dir"], automation["state_dir"], *config["runtime"]["path"].split(":")):

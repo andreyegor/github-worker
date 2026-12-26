@@ -135,6 +135,44 @@ def require_eligible(api, number):
     return issue
 
 
+def board(api, number, move):
+    issue = require_eligible(api, number)
+    query = """
+    query($id: ID!) {
+      node(id: $id) { ... on Issue {
+        projectItems(first: 100) { nodes {
+          id isArchived
+          project {
+            id title closed
+            field(name: "Status") { ... on ProjectV2SingleSelectField {
+              id options { id name description }
+            } }
+          }
+          status: fieldValueByName(name: "Status") {
+            ... on ProjectV2ItemFieldSingleSelectValue { optionId name }
+          }
+        } }
+      } }
+    }"""
+    data = json.loads(read("gh", "api", "graphql", "-f", f"query={query}", "-f", f"id={issue['node_id']}"))
+    cards = [c for c in data["data"]["node"]["projectItems"]["nodes"]
+             if c and not c["isArchived"] and c.get("project") and not c["project"]["closed"]
+             and (c["project"].get("field") or {}).get("options")]
+    if not move:
+        print(json.dumps(cards, ensure_ascii=False))
+        return
+    item, before, after = move
+    card = next((c for c in cards if c["id"] == item), None)
+    require(card, "У задачи нет такой активной карточки.")
+    field = card["project"]["field"]
+    current = (card["status"] or {}).get("optionId") or "-"
+    require(current == before, "Статус изменился. Перечитай доску.")
+    require(any(o["id"] == after for o in field["options"]), "Нет такого статуса на доске.")
+    if current != after:
+        print(read("gh", "project", "item-edit", "--project-id", card["project"]["id"],
+                   "--id", item, "--field-id", field["id"], "--single-select-option-id", after))
+
+
 def human_comment(item):
     user = item.get("user") or {}
     return (user.get("type") == "User" and user.get("id") not in (None, USER_ID)
@@ -290,12 +328,16 @@ def main(args):
     repo, action, *rest = args
     validate_repo(repo)
     api = f"repos/{repo}"
-    if thread and rest and action in {"eligible", "reply", "commit", "push", "open"}:
+    if thread and rest and action in {"eligible", "board", "reply", "commit", "push", "open"}:
         check_budget(thread, repo, rest[0])
     if action == "eligible" and len(rest) == 1 and re.fullmatch("[1-9][0-9]*", rest[0]):
         require_eligible(api, rest[0])
         print(f"Задача #{rest[0]} доступна.")
         return
+    if action == "board":
+        require(len(rest) in (1, 4) and re.fullmatch("[1-9][0-9]*", rest[0]),
+                "Ожидается board N [ITEM_ID CURRENT_OPTION_ID NEW_OPTION_ID].")
+        return board(api, rest[0], rest[1:])
     if action == "queue" and not rest:
         issues = items(f"{api}/issues?state=open&assignee={LOGIN}")
         print(json.dumps([{"number": i["number"], "title": i["title"], "url": i["html_url"]}

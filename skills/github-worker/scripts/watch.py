@@ -250,9 +250,14 @@ def tick(path, project, repo):
             result = bb("thread", "tell", thread, "--mode", "queue", "--message-file", "-", message=message)
             w.require(result["delivery"] in {"sent", "queued"}, "BB не подтвердил доставку.")
         else:
+            model_args = []
+            if AUTOMATION["model"]:
+                model_args.extend(["--model", AUTOMATION["model"]])
+            if AUTOMATION["effort"]:
+                model_args.extend(["--reasoning-level", AUTOMATION["effort"]])
             result = bb("thread", "spawn", "--project", project, "--machine", w.HOST,
                         "--new-environment", "worktree", "--provider", AUTOMATION["provider"],
-                        "--permission-mode", AUTOMATION["permission_mode"],
+                        *model_args, "--permission-mode", AUTOMATION["permission_mode"],
                         "--title", f"github-worker {repo} #{n}", "--prompt-file", "-", message=message)
             state["threads"][n] = result["id"]
         del state["sending"][n]

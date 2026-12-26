@@ -39,6 +39,8 @@
   },
   "automation": {
     "provider": "codex",
+    "model": null,
+    "effort": null,
     "permission_mode": "auto",
     "cron": "*/5 * * * *",
     "timezone": "Etc/UTC",

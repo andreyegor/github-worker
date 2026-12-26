@@ -79,11 +79,36 @@ class Dispatch(OfflineCase):
         self.assertEqual(self.state()["threads"]["3"], "thr_3")
         self.assertEqual(len(self.deliveries), 1)
 
+    def test_provider_and_model_only_on_spawn(self):
+        with patch.dict(watch.AUTOMATION, provider="pi", model="vendor/model", effort="high"), \
+                patch.dict(worker.CONFIG["budget"]["subscription"], enabled=False):
+            self.spawn()
+            args = self.deliveries[-1][0]
+            self.assertEqual(args[args.index("--provider") + 1], "pi")
+            self.assertEqual(args[args.index("--model") + 1], "vendor/model")
+            self.assertEqual(args[args.index("--reasoning-level") + 1], "high")
+            self.events["3"]["comment 3 182"] = "detail"
+            self.assertTrue(self.tick())
+            args = self.deliveries[-1][0]
+            self.assertEqual(args[1], "tell")
+            self.assertNotIn("--model", args)
+            self.assertNotIn("--reasoning-level", args)
+            self.assertNotIn("--provider", args)
+
+    def test_effort_with_default_model(self):
+        with patch.dict(watch.AUTOMATION, effort="xhigh"):
+            self.spawn()
+            args = self.deliveries[-1][0]
+            self.assertNotIn("--model", args)
+            self.assertEqual(args[args.index("--reasoning-level") + 1], "xhigh")
+
     def test_idle_and_unchanged(self):
         self.assertFalse(self.tick())
         self.assertFalse(self.deliveries)
         self.assertFalse(self.queries)
         self.spawn()
+        self.assertNotIn("--model", self.deliveries[-1][0])
+        self.assertNotIn("--reasoning-level", self.deliveries[-1][0])
         self.assertEqual([q[0] for q in self.queries], ["settings"])
         self.queries.clear()
         self.assertFalse(self.tick())
