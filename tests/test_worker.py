@@ -1,8 +1,10 @@
 """Use an isolated Git repository. Intercept GitHub, BB and every network operation."""
+import io
 import json
 import shutil
 import subprocess
 import unittest
+from contextlib import redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -24,6 +26,8 @@ class Settings(OfflineCase):
         path = self.temporary_folder() / "config.json"
         for section, key, bad in (
             ("bb", "data_dir", "relative/path"), ("github", "user_id", True),
+            ("github", "assigner_allowlist", "alice"), ("github", "assigner_allowlist", ["@"]),
+            ("github", "assigner_allowlist", [""]), ("github", "assigner_allowlist", [123]),
             ("github", "branch_prefix", "wrong//branch"), ("runtime", "request_timeout", 0),
             ("automation", "permission_mode", "full"), ("automation", "unexpected", "field"),
         ):
@@ -33,6 +37,80 @@ class Settings(OfflineCase):
                 path.write_text(json.dumps(config))
                 with self.assertRaises(SystemExit):
                     settings.load(path)
+
+    def test_assigner_config(self):
+        config = settings.load(EXAMPLE)
+        path = self.temporary_folder() / "config.json"
+        del config["github"]["assigner_allowlist"]
+        path.write_text(json.dumps(config))
+        self.assertEqual(settings.load(path)["github"]["assigner_allowlist"], [])
+        config["github"]["assigner_allowlist"] = ["@Alice", "bob"]
+        path.write_text(json.dumps(config))
+        self.assertEqual(settings.load(path)["github"]["assigner_allowlist"], ["@Alice", "bob"])
+
+
+class Assignments(OfflineCase):
+    def setUp(self):
+        super().setUp()
+        self.replace(worker, "ASSIGNERS", {"alice"})
+        self.replace(worker, "guard", self.assertFalse)
+        self.ticket = issue(html_url="https://github.com/org/web/issues/12")
+        self.assignment = dict(id=1, created_at="2026-03-01T10:00:00Z", event="assigned",
+                               assignee=BOT, assigner=dict(HUMAN, login="Alice"))
+        self.history = [self.assignment]
+        self.replace(worker, "read", self.request)
+
+    def request(self, *args):
+        if args == ("gh", "api", f"repos/{REPO}/issues/12"):
+            return json.dumps(self.ticket)
+        self.assertEqual(args[:3], ("gh", "api", "--paginate"))
+        if args[3].startswith(f"repos/{REPO}/issues?"):
+            return json.dumps(self.ticket)
+        self.assertEqual(args[3], f"repos/{REPO}/issues/12/events?per_page=100")
+        return "\n".join(map(json.dumps, self.history))
+
+    def allowed(self):
+        return worker.eligible(f"repos/{REPO}", self.ticket)
+
+    def test_latest_bot_assignment_wins(self):
+        stranger = dict(HUMAN, login="bob", id=52)
+        self.ticket["user"] = stranger
+        self.history.insert(0, dict(self.assignment, id=8, assignee=stranger, assigner=stranger))
+        self.assertTrue(self.allowed())
+        self.history.append(dict(self.assignment, id=2, event="unassigned"))
+        self.assertFalse(self.allowed())
+        self.history.insert(0, dict(self.assignment, id=3, actor=HUMAN, assigner=stranger))
+        self.assertFalse(self.allowed())
+        self.history.append(dict(self.assignment, id=4))
+        self.assertTrue(self.allowed())
+
+    def test_missing_or_nonhuman_assigner(self):
+        for source in (None, {}, dict(HUMAN, type="Bot"), dict(HUMAN, id=BOT["id"])):
+            self.history = [self.assignment, dict(self.assignment, id=2, assigner=source, actor=HUMAN)]
+            self.assertFalse(self.allowed())
+        self.history = []
+        self.assertFalse(self.allowed())
+
+    def test_queue_and_direct_request(self):
+        for allowed in (True, False):
+            with redirect_stdout(io.StringIO()) as out:
+                worker.main([REPO, "queue"])
+            self.assertEqual(bool(json.loads(out.getvalue())), allowed)
+            with redirect_stdout(io.StringIO()):
+                if allowed:
+                    worker.main([REPO, "eligible", "12"])
+                else:
+                    with self.assertRaises(SystemExit):
+                        worker.main([REPO, "eligible", "12"])
+            self.history.clear()
+
+    def test_empty_list_skips_api_but_error_with_filter_propagates(self):
+        with patch.object(worker, "items", side_effect=TimeoutError) as get_events:
+            with patch.object(worker, "ASSIGNERS", set()):
+                self.assertTrue(self.allowed())
+                get_events.assert_not_called()
+            with self.assertRaises(TimeoutError):
+                self.allowed()
 
 
 class Identity(OfflineCase):
@@ -135,6 +213,12 @@ class LocalGit(OfflineCase):
                        dict(labels=[{"name": "agent:blocked"}])):
             with self.subTest(change=change), patch.dict(self.issue, change):
                 self.invoke("commit", "12", allowed=False)
+
+    def test_assignment_checked_before_writes(self):
+        with patch.object(worker, "ASSIGNERS", {"alice"}), patch.object(worker, "items", return_value=[]):
+            self.invoke("commit", "12", allowed=False)
+            self.invoke("push", "12", allowed=False)
+            self.invoke("open", "12", "main", "Title", allowed=False)
 
     def test_commit_and_publish(self):
         self.commit()

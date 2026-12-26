@@ -10,6 +10,7 @@
     "login": "example-bot",
     "user_id": 12345678,
     "branch_prefix": "example-bot/issue-",
+    "assigner_allowlist": [],
     "skip_labels": [
       "agent:skip",
       "agent:blocked"

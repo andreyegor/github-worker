@@ -63,6 +63,12 @@ class Replies(OfflineCase):
             self.reply(*args, **kwargs)
         self.assertFalse(self.posts)
 
+    def test_disallowed_assignment_blocks_issue_and_pr_replies(self):
+        self.sources["issues/12/events"] = []
+        with patch.object(worker, "ASSIGNERS", {"alice"}):
+            self.rejected()
+            self.rejected(53, "inline", 43)
+
     def test_destinations_and_idempotency(self):
         for target, kind, source, dest in (
             (12, "comment", 21, "issues/12/comments"),

@@ -25,12 +25,15 @@ def load(path=CONFIG_PATH):
                 check(value[name], example[name], f"{key}.{name}")
         elif isinstance(example, list):
             for item in value:
-                check(item, example[0], key)
+                check(item, example[0] if example else "", key)
         elif isinstance(example, str) and (not value.strip() or any(c in value for c in "\n\r\0")):
             raise SystemExit(f"Проверь значение {key}.")
         elif isinstance(example, int) and value <= 0:
             raise SystemExit(f"Ожидается положительное число в {key}.")
 
+    # Existing installations accepted assignments from everyone.
+    if isinstance(config, dict) and isinstance(config.get("github"), dict):
+        config["github"].setdefault("assigner_allowlist", [])
     check(config, schema, "config")
     bb, gh, automation = config["bb"], config["github"], config["automation"]
     for folder in (bb["home"], bb["data_dir"], automation["state_dir"], *config["runtime"]["path"].split(":")):
@@ -38,6 +41,8 @@ def load(path=CONFIG_PATH):
             raise SystemExit("Пути в конфигурации должны быть абсолютными.")
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]*", gh["login"]):
         raise SystemExit("Проверь github.login.")
+    if any(not re.fullmatch(r"@?[a-zA-Z0-9][a-zA-Z0-9_-]*", name) for name in gh["assigner_allowlist"]):
+        raise SystemExit("В github.assigner_allowlist нужны логины GitHub.")
     if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_/-]*", gh["branch_prefix"]) or "//" in gh["branch_prefix"]:
         raise SystemExit("Проверь github.branch_prefix.")
     author = config["git"]

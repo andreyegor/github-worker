@@ -21,6 +21,7 @@ LOGIN, USER_ID = GH["login"], GH["user_id"]
 NAME, EMAIL = CONFIG["git"]["name"], CONFIG["git"]["email"]
 BRANCH_PREFIX = GH["branch_prefix"]
 SKIP_LABELS = {label.casefold() for label in GH["skip_labels"]}
+ASSIGNERS = {name.removeprefix("@").casefold() for name in GH["assigner_allowlist"]}
 
 # BB can inject a personal GH_TOKEN, Git helper, URL rewrites and author.
 # Pass only the bot's environment to gh, Git and their children.
@@ -68,10 +69,31 @@ def validate_repo(repo):
             "Нужен репозиторий в формате OWNER/REPO.")
 
 
-def assigned(issue):
-    return ("pull_request" not in issue and issue["state"] == "open"
-            and any(a["id"] == USER_ID for a in issue["assignees"])
-            and not any(label["name"].casefold() in SKIP_LABELS for label in issue["labels"]))
+def eligible(api, issue):
+    if ("pull_request" in issue or issue["state"] != "open"
+            or not any(a["id"] == USER_ID for a in issue["assignees"])
+            or any(label["name"].casefold() in SKIP_LABELS for label in issue["labels"])):
+        return False
+    if not ASSIGNERS:
+        return True
+
+    # The current assignees do not identify who assigned them. A later
+    # reassignment supersedes any earlier permission, even on another page.
+    history = items(f"{api}/issues/{issue['number']}/events",
+                    '.[] | select(.event == "assigned" or .event == "unassigned")')
+    latest = max((e for e in history if (e.get("assignee") or {}).get("id") == USER_ID),
+                 key=lambda e: (e["created_at"], e["id"]), default=None)
+    if not latest or latest["event"] != "assigned":
+        return False
+    assigner = latest.get("assigner") or {}
+    return (assigner.get("type") == "User" and assigner.get("id") not in (None, USER_ID)
+            and (assigner.get("login") or "").casefold() in ASSIGNERS)
+
+
+def require_eligible(api, number):
+    issue = json.loads(read("gh", "api", f"{api}/issues/{number}"))
+    require(eligible(api, issue), "Задача недоступна. Проверь статус, метки и кто назначил бота.")
+    return issue
 
 
 def human_comment(item):
@@ -93,8 +115,8 @@ def items(path, selector=".[]"):
 
 
 def reply(api, number, target, kind, source_id, body):
-    issue = json.loads(read("gh", "api", f"{api}/issues/{number}"))
-    require(assigned(issue) and (target != number or not issue.get("locked")),
+    issue = require_eligible(api, number)
+    require(target != number or not issue.get("locked"),
             "Ответ на эту задачу недоступен.")
     if target != number:
         pr = json.loads(read("gh", "api", f"{api}/pulls/{target}"))
@@ -135,6 +157,15 @@ def main(args):
     repo, action, *rest = args
     validate_repo(repo)
     api = f"repos/{repo}"
+    if action == "eligible" and len(rest) == 1 and re.fullmatch("[1-9][0-9]*", rest[0]):
+        require_eligible(api, rest[0])
+        print(f"Задача #{rest[0]} доступна.")
+        return
+    if action == "queue" and not rest:
+        issues = items(f"{api}/issues?state=open&assignee={LOGIN}")
+        print(json.dumps([{"number": i["number"], "title": i["title"], "url": i["html_url"]}
+                          for i in issues if eligible(api, i)], ensure_ascii=False))
+        return
     if action == "reply":
         require(len(rest) == 4 and all(re.fullmatch("[1-9][0-9]*", rest[i]) for i in (0, 1, 3))
                 and (rest[2] == "comment" or (rest[0] != rest[1] and rest[2] in {"inline", "review"})),
@@ -177,9 +208,7 @@ def main(args):
                        ("https://github.com/", "git@github.com:", "ssh://git@github.com/")}
             and read(*GIT, "branch", "--show-current") == branch,
             f"Проверь origin и ветку {branch}.")
-    issue = json.loads(read("gh", "api", f"{api}/issues/{number}"))
-    require(assigned(issue),
-            "Задача закрыта, заблокирована или не назначена боту.")
+    require_eligible(api, number)
     prs = json.loads(read("gh", "pr", "list", "-R", repo, "--state", "all", "--head", branch,
                           "--json", "number,state,author,isCrossRepository,headRefOid"))
     require(not prs or (action != "open" and len(prs) == 1 and prs[0]["state"] == "OPEN"

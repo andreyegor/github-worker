@@ -1,7 +1,7 @@
 """Simulate paginated REST inventories without reading issues or reaching GitHub."""
 from urllib.parse import parse_qs, urlsplit
 
-from tests.support import BOT, HUMAN, REPO, ROBOT, OfflineCase, comment, issue, pull, watch
+from tests.support import BOT, HUMAN, REPO, ROBOT, OfflineCase, comment, issue, pull, watch, worker
 
 SHA = "a" * 40
 
@@ -46,6 +46,21 @@ class Events(OfflineCase):
         before = self.snapshot()
         self.issue["assignees"] = []
         self.assertEqual(self.changed(before), set())
+
+    def test_assignment_filter_applies_to_comments_and_ci(self):
+        self.replace(worker, "ASSIGNERS", {"alice"})
+        event = dict(id=9, created_at="2026-03-01T10:00:00Z", event="assigned",
+                     assignee=BOT, assigner=HUMAN)
+        self.replace(worker, "items", lambda *args: [event])
+        before = self.snapshot()
+        self.assertIn("12", before)
+        event["assigner"] = dict(HUMAN, login="bob", id=43)
+        self.checks.append(dict(id=48, conclusion="failure"))
+        self.data["pulls/53/comments"] = [comment(7)]
+        self.assertEqual(self.snapshot(), {})
+        self.assertEqual(self.changed(before), set())
+        event["assigner"] = HUMAN
+        self.assertEqual(self.changed({}), {"12"})
 
     def test_excluded_issues_and_pr_records(self):
         self.data["issues"] = [

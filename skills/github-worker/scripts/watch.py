@@ -57,7 +57,7 @@ def snapshot(repo):
     issues = items(f"{api}/issues?state=open&assignee={w.LOGIN}")
     current = {}
     for issue in issues:
-        if w.assigned(issue):
+        if w.eligible(api, issue):
             n = str(issue["number"])
             # updated_at also changes on our own replies and unrelated label changes.
             current[n] = {"issue": w.body_version({"body": issue["title"] + "\n" + (issue.get("body") or "")})}
