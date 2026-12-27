@@ -131,22 +131,24 @@ def assigned_drafts(repo):
 
 
 def convert_drafts(repo, path):
+    converted = {}
     log = json.loads(path.read_text()) if path.exists() else {}
     # Recover a successful conversion even when the response was lost.
     if "pending" in log:
         entry = log["pending"]
         item = graphql("""
         query($id: ID!) { node(id: $id) { ... on ProjectV2Item {
-          type content { ... on Issue { id repository { id } } }
+          type content { ... on Issue { id number repository { id } } }
         } } }""", id=entry["item"])["node"]
         if item and item["type"] == "ISSUE" and item["content"]["repository"]["id"] == entry["repository"]:
             log[item["content"]["id"]] = entry
+            converted[str(item["content"]["number"])] = item["content"]["id"]
         del log["pending"]
         save(path, log)
     # Collect every page before mutating the filtered list.
     drafts = assigned_drafts(repo)
     if drafts and budget.subscription(w.CONFIG)["blocked"]:
-        return
+        return converted
     for entry in drafts:
         log["pending"] = entry
         save(path, log)
@@ -157,9 +159,41 @@ def convert_drafts(repo, path):
           }
         }""", item=entry["item"], repository=entry["repository"])
         issue = result["convertProjectV2DraftIssueItemToIssue"]["item"]["content"]
+        converted[str(issue["number"])] = issue["id"]
         log[issue["id"]] = log.pop("pending")
         save(path, log)
         print(f"{repo} #{issue['number']} · Черновик преобразован в issue")
+    return converted
+
+
+def observe_issue(current, api, issue):
+    if not w.eligible(api, issue):
+        return
+    n = str(issue["number"])
+    # updated_at also changes on our own replies and unrelated label changes.
+    current[n] = {"issue": w.body_version({"body": issue["title"] + "\n" + (issue.get("body") or "")})}
+    if issue.get("comments") and not issue.get("locked"):
+        discussion(current[n], api, n)
+
+
+def check_converted(repo, current, converted):
+    api = f"repos/{repo}"
+    # GitHub can lag on the assignee filter or assignment events after conversion.
+    for delay in (0, 2, 5):
+        missing = converted.keys() - current.keys()
+        if not missing:
+            break
+        if delay:
+            time.sleep(delay)
+        for n in missing:
+            try:
+                issue = json.loads(w.read("gh", "api", f"{api}/issues/{n}"))
+                if issue["node_id"] == converted[n] and str(issue["number"]) == n:
+                    observe_issue(current, api, issue)
+            except (subprocess.SubprocessError, OSError, ValueError):
+                continue
+    for n in converted.keys() - current.keys():
+        print(f"{repo} #{n} · Не удалось подтвердить доступ к новой issue. Повтор при следующем опросе.")
 
 
 def snapshot(repo):
@@ -167,12 +201,7 @@ def snapshot(repo):
     issues = items(f"{api}/issues?state=open&assignee={w.LOGIN}")
     current = {}
     for issue in issues:
-        if w.eligible(api, issue):
-            n = str(issue["number"])
-            # updated_at also changes on our own replies and unrelated label changes.
-            current[n] = {"issue": w.body_version({"body": issue["title"] + "\n" + (issue.get("body") or "")})}
-            if issue.get("comments") and not issue.get("locked"):
-                discussion(current[n], api, n)
+        observe_issue(current, api, issue)
     if current:
         for pr in items(f"{api}/pulls?state=open"):
             match = re.fullmatch(rf"{re.escape(w.BRANCH_PREFIX)}([1-9][0-9]*)", pr["head"]["ref"])
@@ -282,13 +311,16 @@ def tick(path, project, repo):
     state = json.loads(path.read_text()) if path.exists() else None
     if state is not None:
         w.require(state["repo"] == repo, "Для этого проекта сохранён другой репозиторий.")
+    converted = {}
     drafts = w.draft_log(repo)
     if state is not None and drafts:
         try:
-            convert_drafts(repo, drafts)
+            converted = convert_drafts(repo, drafts)
         except (SystemExit, OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
             print(f"{repo} · Проверь опрос черновиков GitHub Projects.", file=sys.stderr)
     current = snapshot(repo)
+    if converted:
+        check_converted(repo, current, converted)
     if state is None:
         save(path, {"repo": repo, "seen": current, "pr_tracking": True, "threads": {}, "checking": {}})
         return

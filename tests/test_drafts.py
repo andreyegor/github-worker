@@ -63,12 +63,12 @@ class Drafts(OfflineCase):
 
     def test_recover_lost_response_without_second_mutation(self):
         self.graph.side_effect = [self.page(self.card("a")), TimeoutError(),
-                                  {"node": {"type": "ISSUE", "content": {"id": "I_1", "repository": {"id": "R_1"}}}},
+                                  {"node": {"type": "ISSUE", "content": {"id": "I_1", "number": 12, "repository": {"id": "R_1"}}}},
                                   self.page()]
         with self.assertRaises(TimeoutError):
             watch.convert_drafts(REPO, self.log)
         self.assertFalse(self.allowed())
-        watch.convert_drafts(REPO, self.log)
+        self.assertEqual(watch.convert_drafts(REPO, self.log), {"12": "I_1"})
         self.assertTrue(self.allowed())
         self.assertEqual(sum("mutation" in c.args[0] for c in self.graph.call_args_list), 1)
 
@@ -90,6 +90,34 @@ class Drafts(OfflineCase):
         self.assertEqual(bb.call_args.args[:2], ("thread", "spawn"))
         self.assertIn("issue #12", bb.call_args.kwargs["message"])
         self.assertEqual(json.loads(path.read_text())["threads"], {"12": "thr_12"})
+
+    def test_new_issues_missing_from_list_or_assignment_history(self):
+        path = self.folder / "project.json"
+        worker.save(path, {"repo": REPO, "seen": {}, "threads": {}, "checking": {}})
+        self.graph.side_effect = [self.page(self.card("a"), self.card("b")), self.converted(12), self.converted(13)]
+        tickets = {str(n): dict(self.ticket, number=n, node_id=f"I_{n}") for n in (12, 13)}
+        self.replace(watch, "items", lambda url: [tickets["12"]] if "/issues?" in url else [])
+        self.replace(worker, "items", Mock(side_effect=[[], self.history, self.history]))
+        self.replace(worker, "read", lambda *args: json.dumps(tickets[args[-1].split("/")[-1]]))
+        bb = self.replace(watch, "bb", Mock(side_effect=[{"id": "thr_12"}, {"id": "thr_13"}]))
+        with redirect_stdout(StringIO()):
+            watch.tick(path, "proj_test", REPO)
+        self.assertEqual(json.loads(path.read_text())["threads"], {"12": "thr_12", "13": "thr_13"})
+        self.assertEqual(bb.call_count, 2)
+
+    def test_recheck_waits_for_assignment_and_rejects_mismatched_id(self):
+        worker.save(self.log, {"I_1": {"creator": "alice"}})
+        self.replace(worker, "read", Mock(return_value=json.dumps(self.ticket)))
+        self.replace(worker, "items", Mock(side_effect=[[], self.history]))
+        current = {}
+        with patch.object(watch.time, "sleep") as sleep:
+            watch.check_converted(REPO, current, {"12": "I_1"})
+            sleep.assert_called_once_with(2)
+        self.assertIn("12", current)
+        current.clear()
+        with patch.object(watch.time, "sleep"), redirect_stdout(StringIO()):
+            watch.check_converted(REPO, current, {"12": "I_other"})
+        self.assertFalse(current)
 
     def test_unlinked_repository_and_first_poll_do_not_convert(self):
         self.assertIsNone(worker.draft_log("org/other"))
