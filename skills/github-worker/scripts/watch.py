@@ -18,7 +18,7 @@ from worker import items, save
 AUTOMATION = w.CONFIG["automation"]
 
 
-def pull_status(pr, reviews):
+def pull_status(signals, pr, reviews, ci_version):
     status = "draft" if pr.get("draft") else "ready"
     decisions = {}
     for review in reviews:
@@ -26,9 +26,15 @@ def pull_status(pr, reviews):
         if (user.get("type") == "User" and user.get("id") not in (None, w.USER_ID)
                 and not review.get("performed_via_github_app")
                 and review.get("state") in {"APPROVED", "CHANGES_REQUESTED"}):
-            decisions[user["id"]] = review["state"]
+            decisions[user["id"]] = review
     if decisions:
-        status += " " + ",".join(sorted(decisions.values()))
+        states = sorted(r["state"] for r in decisions.values())
+        if status == "ready" and "CHANGES_REQUESTED" not in states:
+            # Wake the agent even for a repeated approval without a body.
+            for review in decisions.values():
+                key = f"approval {pr['number']} {int(review['id'])}"
+                signals[key] = f"{pr['head']['sha']} {w.body_version(review)} {ci_version}"
+        status += " " + ",".join(states)
     return status
 
 
@@ -54,18 +60,32 @@ def discussion(signals, api, target, reviews=None):
                 signals[f"{kind} {target} {int(entry['id'])}"] = version
 
 
-def failures(signals, api, pr):
+def checks(signals, api, pr):
     sha = pr["head"]["sha"]
     base = f"{api}/commits/{sha}"
+    completed = []
+    ready = True
     for check in items(f"{base}/check-runs?filter=latest", ".check_runs[]"):
+        if check["conclusion"] not in {"success", "neutral", "skipped"}:
+            ready = False
+        else:
+            completed.append(("check", check["id"]))
         if check["conclusion"] in {"failure", "timed_out", "startup_failure"}:
             signals[f"check {pr['number']} {check['id']}"] = sha
     # The statuses endpoint orders each context newest first.
     seen = set()
     for status in items(f"{base}/statuses"):
-        if status["context"] not in seen and status["state"] in {"failure", "error"}:
+        if status["context"] in seen:
+            continue
+        if status["state"] != "success":
+            ready = False
+        else:
+            completed.append(("status", status["id"]))
+        if status["state"] in {"failure", "error"}:
             signals[f"status {pr['number']} {status['id']}"] = sha
         seen.add(status["context"])
+    # A full CI run can finish between two polls.
+    return w.body_version({"body": json.dumps(sorted(completed))}) if ready else "waiting"
 
 
 def snapshot(repo):
@@ -88,10 +108,10 @@ def snapshot(repo):
                 continue
             signals = current[match[1]]
             reviews = items(f"{api}/pulls/{pr['number']}/reviews")
-            signals[f"pr {pr['number']}"] = pull_status(pr, reviews)
+            ci_version = checks(signals, api, pr)
+            signals[f"pr {pr['number']}"] = pull_status(signals, pr, reviews, ci_version)
             if not pr.get("locked"):
                 discussion(signals, api, pr["number"], reviews)
-            failures(signals, api, pr)
     return current
 
 
@@ -282,9 +302,14 @@ def tick(path, project, repo):
         if any(event.startswith("pr ") for event in events):
             message += (" Сверь PR через worker pr view по номеру, включая закрытые и слитые PR. Обнови Status "
                         "существующей карточки issue через worker board по правилам канбана.")
-        if all(event.startswith("pr ") for event in events):
+        approvals = [key for key in current[n] if key.startswith("approval ")]
+        if approvals:
+            message += (f" Актуальные аппрувы: {', '.join(approvals)}. Перечитай раздел «Слияние после "
+                        "аппрува» в установленном github-worker/SKILL.md. Разбери текст ревью и построчные "
+                        "замечания, внеси нужные правки и сам выполни слияние после проверок по инструкции.")
+        elif all(event.startswith("pr ") for event in events):
             message += " Не меняй код, не создавай и не изменяй PR."
-        else:
+        if any(not event.startswith(("pr ", "approval ")) for event in events):
             message += (" Ответь по существу на новые вопросы и замечания. Если нужны изменения кода, "
                         "доведи задачу до PR или обнови его.")
         # BB spawn/tell have no idempotency key. A lost acknowledgement must not cause a second run.

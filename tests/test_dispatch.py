@@ -79,6 +79,25 @@ class Dispatch(OfflineCase):
         self.assertEqual(self.state()["threads"]["3"], "thr_3")
         self.assertEqual(len(self.deliveries), 1)
 
+    def test_approval_delegates_to_agent_with_or_without_comments(self):
+        self.events["2"].update({"pr 53": "ready APPROVED", "approval 53 7": "sha"})
+        self.assertTrue(self.tick())
+        message = self.deliveries[-1][1]
+        self.assertIn("approval 53 7", message)
+        self.assertIn("сам выполни слияние", message)
+        self.assertNotIn("Не меняй код", message)
+        self.assertFalse(self.tick())
+        self.events["2"]["inline 53 8"] = "body"
+        self.assertTrue(self.tick())
+        message = self.deliveries[-1][1]
+        self.assertIn("approval 53 7", message)
+        self.assertIn("Ответь", message)
+        self.assertIn("сам выполни слияние", message)
+        del self.events["2"]["approval 53 7"]
+        self.events["2"]["pr 53"] = "ready"
+        self.assertTrue(self.tick())
+        self.assertNotIn("выполни слияние", self.deliveries[-1][1])
+
     def test_board_only_after_upgrade(self):
         state = self.state()
         del state["pr_tracking"]

@@ -99,11 +99,38 @@ class Events(OfflineCase):
         review = comment(7, body="", state="APPROVED")
         self.data["pulls/53/reviews"] = [review]
         approved = self.snapshot()
-        self.assertEqual(dict(watch.changes(before, approved)), {"12": ["pr 53 ready APPROVED"]})
+        self.assertEqual(dict(watch.changes(before, approved)), {"12": ["approval 53 7", "pr 53 ready APPROVED"]})
         review["state"] = "DISMISSED"
         self.assertEqual(self.changed(approved), {"12"})
         review.update(user=ROBOT, state="CHANGES_REQUESTED")
         self.assertEqual(self.changed(before), set())
+
+    def test_approval_repeats_and_ci_recovery(self):
+        reviews = self.data["pulls/53/reviews"] = [comment(7, state="APPROVED", body="")]
+        before = self.snapshot()
+        self.assertFalse(self.changed(before))
+        reviews.append(comment(8, state="APPROVED", body=""))
+        self.assertEqual(dict(watch.changes(before, self.snapshot())), {"12": ["approval 53 8"]})
+        before = self.snapshot()
+        self.pr["head"]["sha"] = "b" * 40
+        self.assertEqual(self.changed(before), {"12"})
+        self.pr["head"]["sha"] = SHA
+        self.checks.append(dict(id=9, conclusion=None))
+        pending = self.snapshot()
+        self.checks[0]["conclusion"] = "success"
+        self.assertEqual(dict(watch.changes(pending, self.snapshot())), {"12": ["approval 53 8"]})
+        self.assertEqual(self.changed(before), {"12"})  # CI started and finished between polls.
+        self.assertFalse(self.changed(self.snapshot()))
+
+    def test_no_merge_prompt_for_draft_or_blocking_review(self):
+        reviews = self.data["pulls/53/reviews"] = [comment(7, state="APPROVED")]
+        self.pr["draft"] = True
+        self.assertNotIn("approval 53 7", self.snapshot()["12"])
+        self.pr["draft"] = False
+        reviews.append(comment(8, state="CHANGES_REQUESTED", user=dict(HUMAN, id=43)))
+        self.assertNotIn("approval 53 7", self.snapshot()["12"])
+        reviews[-1]["state"] = "DISMISSED"
+        self.assertIn("approval 53 7", self.snapshot()["12"])
 
     def test_closed_and_merged(self):
         before = self.snapshot()
