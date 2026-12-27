@@ -88,6 +88,80 @@ def checks(signals, api, pr):
     return w.body_version({"body": json.dumps(sorted(completed))}) if ready else "waiting"
 
 
+def graphql(query, **variables):
+    data = json.loads(w.read("gh", "api", "graphql", "--input", "-",
+                             payload=json.dumps({"query": query, "variables": variables})))
+    w.require(not data.get("errors"), "Не удалось проверить карточки GitHub Projects.")
+    return data["data"]
+
+
+def assigned_drafts(repo):
+    project = w.GH["draft_project"]
+    cursor = None
+    found = []
+    while True:
+        board = graphql("""
+        query($id: ID!, $cursor: String) {
+          node(id: $id) { ... on ProjectV2 {
+            closed
+            repositories(first: 100) { nodes { id nameWithOwner } }
+            items(first: 100, after: $cursor, query: "is:draft") {
+              pageInfo { hasNextPage endCursor }
+              nodes { id isArchived content { ... on DraftIssue {
+                creator { login }
+                assignees(first: 100) { nodes { databaseId } }
+              } } }
+            }
+          } }
+        }""", id=project["id"], cursor=cursor)["node"]
+        w.require(board and not board["closed"], "Доска черновиков недоступна.")
+        target = next((r["id"] for r in board["repositories"]["nodes"]
+                       if r["nameWithOwner"].casefold() == repo.casefold()), None)
+        w.require(target, "Доска черновиков не связана с репозиторием.")
+        for item in board["items"]["nodes"]:
+            draft = item["content"] or {}
+            creator = (draft.get("creator") or {}).get("login")
+            if (not item["isArchived"] and w.trusted_creator(creator)
+                    and any(a["databaseId"] == w.USER_ID for a in draft["assignees"]["nodes"])):
+                found.append({"item": item["id"], "creator": creator, "repository": target})
+        page = board["items"]["pageInfo"]
+        if not page["hasNextPage"]:
+            return found
+        cursor = page["endCursor"]
+
+
+def convert_drafts(repo, path):
+    log = json.loads(path.read_text()) if path.exists() else {}
+    # Recover a successful conversion even when the response was lost.
+    if "pending" in log:
+        entry = log["pending"]
+        item = graphql("""
+        query($id: ID!) { node(id: $id) { ... on ProjectV2Item {
+          type content { ... on Issue { id repository { id } } }
+        } } }""", id=entry["item"])["node"]
+        if item and item["type"] == "ISSUE" and item["content"]["repository"]["id"] == entry["repository"]:
+            log[item["content"]["id"]] = entry
+        del log["pending"]
+        save(path, log)
+    # Collect every page before mutating the filtered list.
+    drafts = assigned_drafts(repo)
+    if drafts and budget.subscription(w.CONFIG)["blocked"]:
+        return
+    for entry in drafts:
+        log["pending"] = entry
+        save(path, log)
+        result = graphql("""
+        mutation($item: ID!, $repository: ID!) {
+          convertProjectV2DraftIssueItemToIssue(input: {itemId: $item, repositoryId: $repository}) {
+            item { content { ... on Issue { id number } } }
+          }
+        }""", item=entry["item"], repository=entry["repository"])
+        issue = result["convertProjectV2DraftIssueItemToIssue"]["item"]["content"]
+        log[issue["id"]] = log.pop("pending")
+        save(path, log)
+        print(f"{repo} #{issue['number']} · Черновик преобразован в issue")
+
+
 def snapshot(repo):
     api = f"repos/{repo}"
     issues = items(f"{api}/issues?state=open&assignee={w.LOGIN}")
@@ -208,6 +282,12 @@ def tick(path, project, repo):
     state = json.loads(path.read_text()) if path.exists() else None
     if state is not None:
         w.require(state["repo"] == repo, "Для этого проекта сохранён другой репозиторий.")
+    drafts = w.draft_log(repo)
+    if state is not None and drafts:
+        try:
+            convert_drafts(repo, drafts)
+        except (SystemExit, OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
+            print(f"{repo} · Проверь опрос черновиков GitHub Projects.", file=sys.stderr)
     current = snapshot(repo)
     if state is None:
         save(path, {"repo": repo, "seen": current, "pr_tracking": True, "threads": {}, "checking": {}})
@@ -383,6 +463,8 @@ def main():
         return
     if not args.run:
         print(f"{args.repo} · доступных задач {len(snapshot(args.repo))}")
+        if w.draft_log(args.repo):
+            print(f"Назначенных черновиков: {len(assigned_drafts(args.repo))}")
         return
     w.require(os.getenv("BB_AUTOMATION_ID") and os.getenv("BB_AUTOMATION_RUN_ID")
               and not os.getenv("BB_THREAD_ID"), "Нужен запуск из BB Automations.")

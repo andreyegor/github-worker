@@ -43,6 +43,8 @@ def load(path=CONFIG_PATH):
     # Existing installations accepted assignments from everyone.
     if isinstance(config, dict) and isinstance(config.get("github"), dict):
         config["github"].setdefault("assigner_allowlist", [])
+        if config["github"].setdefault("draft_project", None) is not None:
+            schema["github"]["draft_project"] = {"repo": "owner/repo", "id": "PVT_id"}
     if isinstance(config, dict) and isinstance(config.get("automation"), dict):
         for key in ("model", "effort"):
             if config["automation"].setdefault(key, None) is not None:
@@ -58,6 +60,10 @@ def load(path=CONFIG_PATH):
         raise SystemExit("В github.assigner_allowlist нужны логины GitHub.")
     if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_/-]*", gh["branch_prefix"]) or "//" in gh["branch_prefix"]:
         raise SystemExit("Проверь github.branch_prefix.")
+    draft = gh["draft_project"]
+    if draft and not (re.fullmatch(r"[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+", draft["repo"])
+                      and re.fullmatch(r"PVT_[a-zA-Z0-9_-]+", draft["id"])):
+        raise SystemExit("Проверь github.draft_project.")
     author = config["git"]
     if (not re.fullmatch(r"[^<>\s@]+@[^<>\s@]+", author["email"])
             or any(c in author["name"] for c in "<>") or author["name"] != author["name"].strip()):

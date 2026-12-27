@@ -108,6 +108,17 @@ def validate_repo(repo):
             "Нужен репозиторий в формате OWNER/REPO.")
 
 
+def draft_log(repo):
+    project = GH["draft_project"]
+    if project and project["repo"].casefold() == repo.casefold():
+        return Path(CONFIG["automation"]["state_dir"]) / f"drafts-{project['id']}.json"
+
+
+def trusted_creator(login):
+    # Projects exposes the draft creator but no assignment history.
+    return bool(login) and (not ASSIGNERS or login.casefold() in ASSIGNERS or login.casefold() == LOGIN.casefold())
+
+
 def eligible(api, issue):
     if ("pull_request" in issue or issue["state"] != "open"
             or not any(a["id"] == USER_ID for a in issue["assignees"])
@@ -125,6 +136,15 @@ def eligible(api, issue):
     if not latest or latest["event"] != "assigned":
         return False
     assigner = latest.get("assigner") or {}
+    if assigner.get("id") == USER_ID:
+        # GitHub attributes the initial assignment on conversion to the bot.
+        log = draft_log(api.removeprefix("repos/"))
+        if (not log or not log.exists() or issue.get("user", {}).get("id") != USER_ID
+                or latest["created_at"] != issue.get("created_at")
+                or sum((e.get("assignee") or {}).get("id") == USER_ID for e in history) != 1):
+            return False
+        record = json.loads(log.read_text()).get(issue.get("node_id"))
+        return bool(record and trusted_creator(record["creator"]))
     return (assigner.get("type") == "User" and assigner.get("id") not in (None, USER_ID)
             and (assigner.get("login") or "").casefold() in ASSIGNERS)
 
