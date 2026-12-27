@@ -148,7 +148,8 @@ def closed_pulls(repo, before, current):
 def changes(before, current):
     for n in sorted(current, key=int):
         if n not in before:
-            yield n, ["assigned"]
+            pulls = sorted(f"{k} {v}" for k, v in current[n].items() if k.startswith("pr "))
+            yield n, ["assigned", *pulls]
         else:
             events = sorted(f"{k} {v}" if k.startswith("pr ") else k
                             for k, v in current[n].items() if before[n].get(k) != v)
@@ -240,7 +241,8 @@ def tick(path, project, repo):
     rule = w.CONFIG["budget"]["tokens"]
     unavailable = []
     subscription = None
-    for n, events in sorted(pending.items(), key=lambda pair: pair[1] == ["assigned"]):
+    delivered = False
+    for n, events in sorted(pending.items(), key=lambda pair: "assigned" in pair[1]):
         if n in state.get("sending", {}):
             continue
         thread = state["threads"].get(n)
@@ -291,8 +293,9 @@ def tick(path, project, repo):
             checking[n] = thread
             paused.pop(n, None)
             save(path, state)
+            delivered = True
             print(f"{repo} #{n} · Продолжение после сброса подписки")
-            return
+            continue
         if not events:
             continue
 
@@ -300,7 +303,7 @@ def tick(path, project, repo):
                    f"События Automations: {', '.join(events)}. Сверь их актуальность в GitHub. "
                    "Не переключайся на другие задачи.")
         if any(event.startswith("pr ") for event in events):
-            message += (" Сверь PR через worker pr view по номеру, включая закрытые и слитые PR. Обнови Status "
+            message += (" Сверь каждый указанный PR через worker pr view по номеру, включая закрытые и слитые PR. Обнови Status "
                         "существующей карточки issue через worker board по правилам канбана.")
         approvals = [key for key in current[n] if key.startswith("approval ")]
         if approvals:
@@ -335,10 +338,12 @@ def tick(path, project, repo):
         state.get("finished", {}).pop(n, None)
         state["seen"][n] = current[n]
         save(path, state)
+        delivered = True
         print(f"{repo} #{n} → {state['threads'][n]}")
-        return
     if json.dumps(state, sort_keys=True) != original:
         save(path, state)
+    if delivered:
+        return
     if state.get("sending"):
         raise SystemExit("Проверь незавершённую отправку BB для задач " + ", ".join(state["sending"]))
     if unavailable:

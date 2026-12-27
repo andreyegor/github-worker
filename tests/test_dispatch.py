@@ -174,8 +174,7 @@ class Dispatch(OfflineCase):
         self.assertEqual(self.state(), before)
         self.percent = 0
         self.tick()
-        self.assertEqual(self.deliveries[-1][0][1:3], ("tell", "thr_3"))
-        self.tick()
+        self.assertEqual(self.deliveries[1][0][1:3], ("tell", "thr_3"))
         self.assertEqual(self.state()["threads"]["4"], "thr_4")
         self.assertEqual(self.state()["seen"], self.events)
         self.assertEqual(len(self.deliveries), 3)
@@ -291,16 +290,37 @@ class Dispatch(OfflineCase):
         self.assertFalse(self.tick())
         self.assertEqual(len(self.deliveries), 2)
 
-    def test_priority_and_backlog(self):
+    def test_multiple_pr_changes_coalesce_per_issue(self):
+        self.events["2"].update({"pr 5": "draft", "pr 6": "ready"})
+        self.events["3"] = {"issue": "new", "pr 7": "draft"}
+        self.tick()
+        self.assertEqual(len(self.deliveries), 2)
+        self.assertIn("pr 7 draft", self.deliveries[1][1])
+        self.events["2"].update({"pr 5": "ready", "pr 6": "draft"})
+        self.events["3"]["pr 7"] = "ready"
+        self.tick()
+        self.assertEqual([args[2] for args, _ in self.deliveries[2:]], ["thr_2", "thr_3"])
+        self.assertIn("pr 5 ready", self.deliveries[2][1])
+        self.assertIn("pr 6 draft", self.deliveries[2][1])
+        self.assertIn("pr 7 ready", self.deliveries[3][1])
+        self.assertFalse(self.tick())
+
+    def test_retry_does_not_delay_other_tasks(self):
+        self.spawn()
+        self.status = "error"
+        self.events["4"] = {"issue": "new"}
+        with patch.object(watch, "retry_request", return_value="req_3"):
+            self.tick()
+        self.assertEqual([args[1] for args, _ in self.deliveries], ["spawn", "retry", "spawn"])
+
+    def test_priority_and_batch_delivery(self):
         self.spawn()
         self.status = "error"
         self.events.update({"1": {"issue": "first"}, "4": {"issue": "fourth"}})
         self.events["3"]["check 7 124"] = "sha"
         self.tick()
-        self.assertEqual(self.deliveries[-1][0][2], "thr_3")
-        self.tick()
-        self.assertNotIn("4", self.state()["seen"])
-        self.tick()
+        self.assertEqual(self.deliveries[1][0][2], "thr_3")
+        self.assertEqual(set(self.state()["threads"]), {"1", "3", "4"})
         self.assertEqual(self.state()["seen"], self.events)
         self.assertEqual(len(self.deliveries), 4)
 
