@@ -1,4 +1,5 @@
 """Simulate paginated REST inventories without reading issues or reaching GitHub."""
+import json
 from urllib.parse import parse_qs, urlsplit
 
 from tests.support import BOT, HUMAN, REPO, ROBOT, OfflineCase, comment, issue, pull, watch, worker
@@ -83,9 +84,42 @@ class Events(OfflineCase):
         self.data["pulls"] = []
         before = self.snapshot()
         self.data["pulls"] = [self.pr]
-        self.assertEqual(self.changed(before), set())
+        self.assertEqual(dict(watch.changes(before, self.snapshot())), {"12": ["pr 53 ready"]})
+        before = self.snapshot()
         self.pr["head"]["sha"] = "b" * 40
         self.assertEqual(self.changed(before), set())
+
+    def test_draft_and_review_decisions_without_text(self):
+        before = self.snapshot()
+        self.pr["draft"] = True
+        draft = self.snapshot()
+        self.assertEqual(dict(watch.changes(before, draft)), {"12": ["pr 53 draft"]})
+        self.assertEqual(dict(watch.changes(draft, before)), {"12": ["pr 53 ready"]})
+        self.pr["draft"] = False
+        review = comment(7, body="", state="APPROVED")
+        self.data["pulls/53/reviews"] = [review]
+        approved = self.snapshot()
+        self.assertEqual(dict(watch.changes(before, approved)), {"12": ["pr 53 ready APPROVED"]})
+        review["state"] = "DISMISSED"
+        self.assertEqual(self.changed(approved), {"12"})
+        review.update(user=ROBOT, state="CHANGES_REQUESTED")
+        self.assertEqual(self.changed(before), set())
+
+    def test_closed_and_merged(self):
+        before = self.snapshot()
+        self.pr["state"] = "closed"
+        self.replace(worker, "read", lambda *args: json.dumps(self.pr))
+        for merged, status in [(None, "closed"), ("today", "merged")]:
+            self.pr["merged_at"] = merged
+            current = self.snapshot()
+            watch.closed_pulls(REPO, before, current)
+            self.assertEqual(dict(watch.changes(before, current)), {"12": [f"pr 53 {status}"]})
+            self.assertEqual(self.changed(current), set())
+            self.assertEqual(dict(watch.changes(current, before)), {"12": ["pr 53 ready"]})
+        self.pr["user"] = HUMAN
+        current = self.snapshot()
+        watch.closed_pulls(REPO, before, current)
+        self.assertFalse(dict(watch.changes(before, current)))
 
     def test_unrelated_pull_requests(self):
         before = self.snapshot()

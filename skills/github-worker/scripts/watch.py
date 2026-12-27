@@ -18,12 +18,26 @@ from worker import items, save
 AUTOMATION = w.CONFIG["automation"]
 
 
-def discussion(signals, api, target, pr=False):
+def pull_status(pr, reviews):
+    status = "draft" if pr.get("draft") else "ready"
+    decisions = {}
+    for review in reviews:
+        user = review.get("user") or {}
+        if (user.get("type") == "User" and user.get("id") not in (None, w.USER_ID)
+                and not review.get("performed_via_github_app")
+                and review.get("state") in {"APPROVED", "CHANGES_REQUESTED"}):
+            decisions[user["id"]] = review["state"]
+    if decisions:
+        status += " " + ",".join(sorted(decisions.values()))
+    return status
+
+
+def discussion(signals, api, target, reviews=None):
     general = items(f"{api}/issues/{target}/comments")
     groups = {"comment": general}
-    if pr:
+    if reviews is not None:
         groups["inline"] = items(f"{api}/pulls/{target}/comments")
-        groups["review"] = items(f"{api}/pulls/{target}/reviews")
+        groups["review"] = reviews
     # Ignore edits to an already answered revision and comments by bots.
     answered = set()
     for entries in groups.values():
@@ -73,8 +87,10 @@ def snapshot(repo):
                     or pr["head"]["repo"]["id"] != pr["base"]["repo"]["id"]):
                 continue
             signals = current[match[1]]
+            reviews = items(f"{api}/pulls/{pr['number']}/reviews")
+            signals[f"pr {pr['number']}"] = pull_status(pr, reviews)
             if not pr.get("locked"):
-                discussion(signals, api, pr["number"], pr=True)
+                discussion(signals, api, pr["number"], reviews)
             failures(signals, api, pr)
     return current
 
@@ -95,12 +111,27 @@ def verify_project(project, repo):
               "Выбери проект этого репозитория с рабочей папкой на настроенном хосте BB.")
 
 
+def closed_pulls(repo, before, current):
+    # A missing PR may have been closed, merged or moved to another issue.
+    for n in before.keys() & current.keys():
+        for key, status in before[n].items():
+            if not key.startswith("pr ") or key in current[n] or status in ("closed", "merged"):
+                continue
+            number = int(key.split()[1])
+            pr = json.loads(w.read("gh", "api", f"repos/{repo}/pulls/{number}"))
+            if (pr["state"] == "closed" and pr["user"]["id"] == w.USER_ID
+                    and pr["head"]["ref"] == f"{w.BRANCH_PREFIX}{n}"
+                    and pr["head"]["repo"] and pr["head"]["repo"]["id"] == pr["base"]["repo"]["id"]):
+                current[n][key] = "merged" if pr["merged_at"] else "closed"
+
+
 def changes(before, current):
     for n in sorted(current, key=int):
         if n not in before:
             yield n, ["assigned"]
         else:
-            events = sorted(k for k, v in current[n].items() if before[n].get(k) != v)
+            events = sorted(f"{k} {v}" if k.startswith("pr ") else k
+                            for k, v in current[n].items() if before[n].get(k) != v)
             if events:
                 yield n, events
 
@@ -158,12 +189,18 @@ def tick(path, project, repo):
         w.require(state["repo"] == repo, "Для этого проекта сохранён другой репозиторий.")
     current = snapshot(repo)
     if state is None:
-        save(path, {"repo": repo, "seen": current, "threads": {}, "checking": {}})
+        save(path, {"repo": repo, "seen": current, "pr_tracking": True, "threads": {}, "checking": {}})
         return
 
     # Keep undispatched changes pending, including those arriving while the owner is busy.
     original = json.dumps(state, sort_keys=True)
     before = state["seen"]
+    if not state.get("pr_tracking"):
+        # Seed existing PRs silently when upgrading a saved inventory.
+        for n in before.keys() & current.keys():
+            before[n].update((k, v) for k, v in current[n].items() if k.startswith("pr "))
+        state["pr_tracking"] = True
+    closed_pulls(repo, before, current)
     pending = dict(changes(before, current))
     paused = state.get("paused", {})
     for n in list(paused):
@@ -241,8 +278,15 @@ def tick(path, project, repo):
 
         message = (f"Используй скилл github-worker в режиме работы только для {repo} issue #{n}. "
                    f"События Automations: {', '.join(events)}. Сверь их актуальность в GitHub. "
-                   "Ответь по существу на новые вопросы и замечания. Если нужны изменения кода, "
-                   "доведи задачу до PR или обнови его. Не переключайся на другие задачи.")
+                   "Не переключайся на другие задачи.")
+        if any(event.startswith("pr ") for event in events):
+            message += (" Сверь PR через worker pr view по номеру, включая закрытые и слитые PR. Обнови Status "
+                        "существующей карточки issue через worker board по правилам канбана.")
+        if all(event.startswith("pr ") for event in events):
+            message += " Не меняй код, не создавай и не изменяй PR."
+        else:
+            message += (" Ответь по существу на новые вопросы и замечания. Если нужны изменения кода, "
+                        "доведи задачу до PR или обнови его.")
         # BB spawn/tell have no idempotency key. A lost acknowledgement must not cause a second run.
         state.setdefault("sending", {})[n] = current[n]
         save(path, state)

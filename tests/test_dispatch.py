@@ -79,6 +79,25 @@ class Dispatch(OfflineCase):
         self.assertEqual(self.state()["threads"]["3"], "thr_3")
         self.assertEqual(len(self.deliveries), 1)
 
+    def test_board_only_after_upgrade(self):
+        state = self.state()
+        del state["pr_tracking"]
+        self.path.write_text(json.dumps(state))
+        self.events["2"]["pr 53"] = "draft"
+        self.assertFalse(self.tick())
+        self.events["2"]["pr 53"] = "ready"
+        self.assertTrue(self.tick())
+        message = self.deliveries[-1][1]
+        self.assertIn("pr 53 ready", message)
+        self.assertIn("worker board", message)
+        self.assertIn("Не меняй код", message)
+        self.assertFalse(self.tick())
+        self.events["2"].update({"pr 53": "draft", "comment 53 5": "v1"})
+        self.assertTrue(self.tick())
+        message = self.deliveries[-1][1]
+        self.assertIn("worker board", message)
+        self.assertIn("Ответь", message)
+
     def test_provider_and_model_only_on_spawn(self):
         with patch.dict(watch.AUTOMATION, provider="pi", model="vendor/model", effort="high"), \
                 patch.dict(worker.CONFIG["budget"]["subscription"], enabled=False):
