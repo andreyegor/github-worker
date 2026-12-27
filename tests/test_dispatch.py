@@ -274,21 +274,37 @@ class Dispatch(OfflineCase):
         self.assertFalse(self.state()["paused"])
         self.assertEqual(len(self.deliveries), 1)
 
-    def test_active_thread_defers_then_coalesces(self):
+    def test_active_thread_queues_only_new_events(self):
         self.spawn()
         self.status = "active"
-        self.events["3"]["comment 3 182"] = "detail"
-        self.assertFalse(self.tick())
-        self.assertNotIn("comment 3 182", self.state()["seen"]["3"])
-        self.events["3"]["inline 7 11"] = "second"
-        self.status = "idle"
-        self.tick()
+        self.events["3"].update({"comment 3 182": "detail", "pr 7": "ready"})
+        self.assertTrue(self.tick())
         args, message = self.deliveries[-1]
         self.assertEqual(args[1:3], ("tell", "thr_3"))
         self.assertIn("comment 3 182", message)
-        self.assertIn("inline 7 11", message)
+        self.assertIn("pr 7 ready", message)
         self.assertFalse(self.tick())
-        self.assertEqual(len(self.deliveries), 2)
+        self.assertEqual(self.state()["checking"]["3"], "thr_3")
+        self.events["3"]["inline 7 11"] = "second"
+        self.assertTrue(self.tick())
+        self.assertIn("inline 7 11", self.deliveries[-1][1])
+        self.assertNotIn("comment 3 182", self.deliveries[-1][1])
+        self.status = "idle"
+        self.assertFalse(self.tick())
+        self.assertEqual(len(self.deliveries), 3)
+        self.assertNotIn("3", self.state()["checking"])
+
+    def test_active_thread_over_limit_waits_for_idle_before_handoff(self):
+        self.spawn()
+        self.status = "active"
+        self.tokens["thr_3"] = 500001
+        self.events["3"]["pr 7"] = "ready"
+        self.assertFalse(self.tick())
+        self.finish.assert_not_called()
+        self.assertNotIn("pr 7", self.state()["seen"]["3"])
+        self.status = "idle"
+        self.assertIn("draft", self.tick())
+        self.assertEqual(len(self.deliveries), 1)
 
     def test_multiple_pr_changes_coalesce_per_issue(self):
         self.events["2"].update({"pr 5": "draft", "pr 6": "ready"})
@@ -326,10 +342,10 @@ class Dispatch(OfflineCase):
 
     def test_obsolete_and_reassigned(self):
         self.spawn()
-        self.status = "active"
+        self.percent = 70
         self.events["3"]["comment 3 87"] = "question"
         self.assertFalse(self.tick())
-        self.status = "idle"
+        self.percent = 0
         del self.events["3"]
         self.assertFalse(self.tick())
         self.events["3"] = {"issue": "again"}

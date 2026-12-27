@@ -213,7 +213,7 @@ def tick(path, project, repo):
         save(path, {"repo": repo, "seen": current, "pr_tracking": True, "threads": {}, "checking": {}})
         return
 
-    # Keep undispatched changes pending, including those arriving while the owner is busy.
+    # Keep changes pending until BB confirms delivery or queueing.
     original = json.dumps(state, sort_keys=True)
     before = state["seen"]
     if not state.get("pr_tracking"):
@@ -256,10 +256,17 @@ def tick(path, project, repo):
             if len(rows) != 1 or rows[0]["id"] != thread or rows[0]["archivedAt"]:
                 unavailable.append(n)
                 continue
-            if rows[0]["status"] not in {"idle", "error"}:
+            status = rows[0]["status"]
+            # Queue GitHub events during a turn, but defer final accounting and recovery.
+            if status == "active":
+                if not events or events == ["resume"]:
+                    continue
+            elif status not in {"idle", "error"}:
                 continue
             usage = budget.tokens(w.CONFIG, thread)
             if usage["status"] == "limit" and rule["on_limit"] == "draft_pr":
+                if status == "active":
+                    continue
                 try:
                     result = finish_thread(project, repo, n, thread)
                 except (SystemExit, OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
@@ -274,7 +281,7 @@ def tick(path, project, repo):
                 continue
             if usage["blocked"]:
                 continue
-            if rows[0]["status"] == "error":
+            if status == "error":
                 retry = retry_request(thread)
                 if retry == "":
                     continue
