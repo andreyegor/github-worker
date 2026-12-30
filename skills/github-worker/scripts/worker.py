@@ -137,14 +137,18 @@ def eligible(api, issue):
         return False
     assigner = latest.get("assigner") or {}
     if assigner.get("id") == USER_ID:
-        # GitHub attributes the initial assignment on conversion to the bot.
-        log = draft_log(api.removeprefix("repos/"))
-        if (not log or not log.exists() or issue.get("user", {}).get("id") != USER_ID
-                or latest["created_at"] != issue.get("created_at")
-                or sum((e.get("assignee") or {}).get("id") == USER_ID for e in history) != 1):
+        if (issue.get("user") or {}).get("id") != USER_ID:
             return False
-        record = json.loads(log.read_text()).get(issue.get("node_id"))
-        return bool(record and trusted_creator(record["creator"]))
+        # GitHub also attributes converted drafts to the bot. Keep their
+        # original creator checks and wait for pending conversion recovery.
+        log = draft_log(api.removeprefix("repos/"))
+        entries = json.loads(log.read_text()) if log and log.exists() else {}
+        record = entries.get(issue.get("node_id"))
+        if record is None:
+            return "pending" not in entries
+        return (trusted_creator(record["creator"])
+                and latest["created_at"] == issue.get("created_at")
+                and sum((e.get("assignee") or {}).get("id") == USER_ID for e in history) == 1)
     return (assigner.get("type") == "User" and assigner.get("id") not in (None, USER_ID)
             and (assigner.get("login") or "").casefold() in ASSIGNERS)
 

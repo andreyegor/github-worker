@@ -40,12 +40,23 @@ class Drafts(OfflineCase):
     def allowed(self):
         return worker.eligible(f"repos/{REPO}", self.ticket)
 
+    def test_self_assignment_requires_bot_author_and_latest_assignment(self):
+        self.assertTrue(self.allowed())
+        self.log.write_text(json.dumps({"I_other": {"creator": "other"}}))
+        self.history.append(dict(self.assignment, id=2, created_at="tomorrow"))
+        self.assertTrue(self.allowed())
+        self.ticket["user"] = HUMAN
+        self.assertFalse(self.allowed())
+        self.ticket["user"] = BOT
+        self.history.append(dict(self.assignment, id=3, created_at="tomorrow",
+                                 assigner=dict(HUMAN, login="other")))
+        self.assertFalse(self.allowed())
+
     def test_pages_filter_and_initial_assignment(self):
         self.graph.side_effect = [
             self.page(self.card("a"), self.card("b", assigned=False), self.card("c", archived=True),
                       self.card("d", creator={"login": "other"}), more=True),
             self.page(self.card("e", creator=BOT)), self.converted(1), self.converted(2)]
-        self.assertFalse(self.allowed())
         with redirect_stdout(StringIO()):
             watch.convert_drafts(REPO, self.log)
         calls = self.graph.call_args_list
