@@ -144,6 +144,7 @@ class Identity(OfflineCase):
         self.addCleanup(self.config.stop)
         self.env = {"hostId": worker.HOST}
         self.status = {"serverId": worker.SERVER, "dataDir": self.data, "thread": {"id": "thr_test", "environment": self.env}}
+        self.replace(worker, "AUTH", {})
         self.login = BOT.copy()
         self.replace(subprocess, "check_output", self.request)
 
@@ -151,8 +152,12 @@ class Identity(OfflineCase):
         if args[0] == "bb":
             return json.dumps(self.status).encode()
         self.assertEqual(args[0], "gh")
+        self.assertFalse({"GITHUB_TOKEN", "GIT_CONFIG_COUNT"}.intersection(opts["env"]))
+        if args[1] == "auth":
+            self.assertNotIn("GH_TOKEN", opts["env"])
+            return "bot-token"
         self.assertEqual(args[-1], "user")
-        self.assertFalse({"GH_TOKEN", "GITHUB_TOKEN", "GIT_CONFIG_COUNT"}.intersection(opts["env"]))
+        self.assertEqual(opts["env"]["GH_TOKEN"], "bot-token")
         return json.dumps(self.login)
 
     def test_only_configured_server_host_and_account(self):

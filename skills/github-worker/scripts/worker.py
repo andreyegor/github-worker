@@ -31,6 +31,7 @@ ENV = dict(HOME=HOME, PATH=RUNTIME["path"], LANG="C.UTF-8", GH_HOST="github.com"
            GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
            GIT_AUTHOR_NAME=NAME, GIT_AUTHOR_EMAIL=EMAIL,
            GIT_COMMITTER_NAME=NAME, GIT_COMMITTER_EMAIL=EMAIL)
+AUTH = {}
 GIT = ("git", "-c", "credential.helper=", "-c",
        "credential.https://github.com.helper=!gh auth git-credential")
 
@@ -40,8 +41,21 @@ def require(condition, reason):
         raise SystemExit(reason)
 
 
+def command_env(cmd):
+    # Keep credentials out of local Git operations, including commit hooks.
+    if cmd[0] == "gh":
+        return ENV | AUTH
+    if cmd[:len(GIT)] == GIT:
+        args = cmd[len(GIT):]
+        if args[0] == "-C":
+            args = args[2:]
+        if args[0] in ("fetch", "push", "ls-remote"):
+            return ENV | AUTH
+    return ENV
+
+
 def read(*cmd, payload=None):
-    return subprocess.check_output(cmd, env=ENV, text=True, input=payload, timeout=RUNTIME["request_timeout"]).strip()
+    return subprocess.check_output(cmd, env=command_env(cmd), text=True, input=payload, timeout=RUNTIME["request_timeout"]).strip()
 
 
 def guard(diagnostic):
@@ -55,14 +69,27 @@ def guard(diagnostic):
     if thread or not diagnostic or os.getenv("BB_THREAD_ID"):
         require(thread and thread.get("id") and (thread.get("environment") or {}).get("hostId") == HOST,
                 "Нужен тред с окружением на настроенном хосте BB.")
-    user = json.loads(read("gh", "api", "--hostname", "github.com", "user"))
-    require((user.get("login"), user.get("id")) == (LOGIN, USER_ID),
-            "Локальная авторизация gh не соответствует боту. Операция отменена.")
+    authenticate()
     return thread["id"] if thread else None
 
 
+def authenticate():
+    AUTH.clear()
+    try:
+        token = read("gh", "auth", "token", "--hostname", "github.com", "--user", LOGIN)
+    except subprocess.CalledProcessError:
+        raise SystemExit(f"Проверь авторизацию {LOGIN} в gh и поддержку gh auth token --user.") from None
+    require(token, f"gh не вернул токен для {LOGIN}.")
+    user = json.loads(subprocess.check_output(
+        ("gh", "api", "--hostname", "github.com", "user"), env=dict(ENV, GH_TOKEN=token),
+        text=True, timeout=RUNTIME["request_timeout"]))
+    require((user.get("login"), user.get("id")) == (LOGIN, USER_ID),
+            "Локальная авторизация gh не соответствует боту. Операция отменена.")
+    AUTH["GH_TOKEN"] = token
+
+
 def execute(*cmd):
-    raise SystemExit(subprocess.run(cmd, env=ENV).returncode)
+    raise SystemExit(subprocess.run(cmd, env=command_env(cmd)).returncode)
 
 
 def save(path, state):

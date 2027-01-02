@@ -95,7 +95,12 @@ worker pr list --state open --author "$login" --limit 100 --json number,title,he
 ```bash
 root=$(dirname "$(realpath "$W")")/../../..
 bot_path=$(jq -er .runtime.path "$root/config.json") || exit 1
-bot_gh=(env -i HOME="$HOME" PATH="$bot_path" GH_HOST=github.com GH_PROMPT_DISABLED=1 gh)
+bot_gh=(env -i HOME="$HOME" PATH="$bot_path" GH_HOST=github.com GH_PROMPT_DISABLED=1 bash -c '
+  GH_TOKEN=$(gh auth token --hostname github.com --user "$0") || exit 1
+  test -n "$GH_TOKEN" || exit 1
+  export GH_TOKEN
+  exec gh "$@"
+' "$login")
 test "$("${bot_gh[@]}" api user --jq .login)" = "$login" || exit 1
 "${bot_gh[@]}" api "repos/$R/pulls/$P/reviews" --paginate
 "${bot_gh[@]}" api "repos/$R/collaborators/$reviewer/permission" --jq .permission
